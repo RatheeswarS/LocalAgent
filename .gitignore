@@ -1,0 +1,13 @@
+﻿# Python virtual environment
+.venv/
+
+# Python cache files
+__pycache__/
+*.pyc
+
+# Secrets and API keys (NEVER track these)
+.env
+
+# Local databases and personal workspace files
+database/*.db
+workspace/*
