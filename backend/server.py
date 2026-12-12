@@ -2,18 +2,26 @@ import json
 import os
 import queue
 import secrets
+import sys
 import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 import psutil
+import truststore
 from dotenv import load_dotenv
 from fastapi import FastAPI, File, Header, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel
 
+# Logs may go to a cp1252 file; never crash on emoji/Unicode in print()
+for _stream in (sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+
 # Load secret settings from your local .env file (before anything reads them)
 load_dotenv()
+truststore.inject_into_ssl()  # Trust Windows certificates (antivirus/corporate HTTPS scanning)
 
 from backend.core.monitor import ProactiveMonitor  # noqa: E402
 from backend.core.notifications import NotificationHub  # noqa: E402
@@ -24,6 +32,7 @@ from backend.tools.scheduler_tools import ReminderStore  # noqa: E402
 from backend.tools.search_tools import search_laptop_files  # noqa: E402
 from backend.tools.transfer_tools import (  # noqa: E402
     MAX_UPLOAD_BYTES,
+    list_directories,
     list_folder_files,
     prepare_upload_path,
     resolve_approved_file,
@@ -36,15 +45,55 @@ reminders = ReminderStore()
 todos = TodoStore()
 hub = NotificationHub()
 monitor = ProactiveMonitor(hub, reminders)
-appu = build_appu(reminders=reminders, todos=todos)
+appu = build_appu(
+    reminders=reminders,
+    todos=todos,
+    notify=lambda title, message: hub.push(title, message, level="reminder"),
+)
+voice = None
+UPGRADE_RESULT = Path(__file__).resolve().parent.parent / "logs" / "upgrade_result.json"
+
+
+def start_voice() -> None:
+    """Hands-free desktop voice: on unless APPU_VOICE=off in .env."""
+    global voice
+    if os.getenv("APPU_VOICE", "on").strip().lower() in {"off", "0", "false", "no"}:
+        return
+    try:
+        from backend.voice.voice_daemon import VoiceDaemon
+    except ImportError as error:
+        print(f"[Voice] disabled, missing package: {error}")
+        return
+    voice = VoiceDaemon(
+        handle_command=appu.handle_request,
+        model_size=os.getenv("APPU_WHISPER_MODEL", "base.en"),
+        voice=os.getenv("APPU_TTS_VOICE", "en-GB-RyanNeural"),
+        show_orb=os.getenv("APPU_ORB", "on").strip().lower() not in {"off", "0", "false", "no"},
+    )
+    voice.start()
+
+    def speak_alert(item: dict) -> None:
+        if item.get("speak") and item.get("level") in {"reminder", "warning"}:
+            voice.say(f"{item['title']}. {item['message']}")
+
+    hub.subscribe(speak_alert)
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     monitor.start()
+    start_voice()
+    if UPGRADE_RESULT.exists():
+        try:
+            result = json.loads(UPGRADE_RESULT.read_text(encoding="utf-8"))
+            hub.push("Self-upgrade", result.get("message", ""), level="reminder" if result.get("status") == "success" else "warning")
+        finally:
+            UPGRADE_RESULT.unlink(missing_ok=True)
     hub.push(f"{assistant_name()} online", f"All systems operational, {user_title()}.", speak=False)
     yield
     monitor.stop()
+    if voice:
+        voice.stop()
 
 
 app = FastAPI(title="Appu Local Gateway", lifespan=lifespan)
@@ -180,6 +229,7 @@ def get_status(x_appu_pin: str | None = Header(default=None)):
         "reminders": reminders.list_reminders()["reminders"][:4],
         "open_todos": todos.open_count(),
         "awaiting_confirmation": appu.pending is not None,
+        "voice": voice.status() if voice else {"state": "off"},
         "latest_notification_id": hub.latest_id(),
     }
 
@@ -231,37 +281,52 @@ def download_file(
     return FileResponse(path=target, filename=target.name)
 
 
+@app.get("/files/dirs")
+def browse_directories(
+    path: str = Query(default=""),
+    x_appu_pin: str | None = Header(default=None),
+):
+    """List sub-folders for the phone's upload destination picker (user folder only)."""
+    verify_pin(x_appu_pin)
+    result = list_directories(path)
+    if result["status"] != "success":
+        raise HTTPException(status_code=403, detail=result["message"])
+    return result
+
+
 @app.post("/files/upload")
 async def upload_file(
     file: UploadFile = File(...),
+    dest: str = Query(default=""),
     x_appu_pin: str | None = Header(default=None),
 ):
-    """Receive a file from your phone and save it safely into workspace/uploads/."""
+    """Receive a file from your phone and save it into any allowed folder (default workspace/uploads/)."""
     verify_pin(x_appu_pin)
     try:
-        dest = prepare_upload_path(file.filename or "")
+        target = prepare_upload_path(file.filename or "", dest)
     except (ValueError, PermissionError) as err:
         raise HTTPException(status_code=400, detail=str(err))
 
     total_bytes = 0
     try:
-        with dest.open("wb") as out_file:
+        with target.open("wb") as out_file:
             while chunk := await file.read(1024 * 1024):  # Read 1 MB at a time
                 total_bytes += len(chunk)
                 if total_bytes > MAX_UPLOAD_BYTES:
                     out_file.close()
-                    dest.unlink(missing_ok=True)
+                    target.unlink(missing_ok=True)
                     raise HTTPException(
                         status_code=413,
-                        detail="File is too large (50 MB max).",
+                        detail=f"File is too large ({MAX_UPLOAD_BYTES // (1024 * 1024)} MB max).",
                     )
                 out_file.write(chunk)
     finally:
         await file.close()
 
+    hub.push("File received", f"{target.name} saved to {target.parent}", speak=False)
     return {
         "status": "success",
-        "filename": dest.name,
-        "saved_to": f"workspace/uploads/{dest.name}",
+        "filename": target.name,
+        "saved_to": str(target),
         "size_kb": round(total_bytes / 1024, 1),
     }

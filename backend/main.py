@@ -1,15 +1,26 @@
+import truststore
 from dotenv import load_dotenv
 
 from backend.agents.file_agent import FileAgent
 from backend.agents.manager_agent import ManagerAgent
-from backend.agents.specialist_agents import MediaAgent, ProductivityAgent, SchedulerAgent
+from backend.agents.specialist_agents import (
+    BrowserAgent,
+    DeveloperAgent,
+    EmailAgent,
+    MediaAgent,
+    OperatorAgent,
+    ProductivityAgent,
+    SchedulerAgent,
+)
 from backend.agents.system_agent import SystemAgent
 from backend.agents.web_agent import WebAgent
 from backend.core.persona import assistant_name, user_title
 from backend.memory.memory_store import MemoryStore
 from backend.providers.claude_cli import ClaudeCLIProvider
 from backend.skills.skill_loader import SkillLoader
-from backend.tools import media_tools
+from backend.tools import email_tools, media_tools
+from backend.tools.browser_tools import BrowserController, get_active_chrome_tab
+from backend.tools.dev_tools import SelfUpgrader, git_commit, git_push, git_status, run_laptop_task
 from backend.tools.file_tools import list_files, read_file, write_file
 from backend.tools.productivity_tools import (
     FocusTools,
@@ -25,13 +36,17 @@ from backend.tools.search_tools import list_approved_folders, search_laptop_file
 from backend.tools.system_tools import close_app, get_system_status, list_approved_apps, open_app, open_url
 from backend.tools.web_tools import fetch_webpage, get_weather, news_search, web_search
 
+truststore.inject_into_ssl()  # Trust Windows certificates (antivirus/corporate HTTPS scanning)
 load_dotenv()
 
 
-def build_registries(reminders: ReminderStore | None = None, todos: TodoStore | None = None) -> dict[str, ToolRegistry]:
+def build_registries(reminders: ReminderStore | None = None, todos: TodoStore | None = None,
+                     upgrader: SelfUpgrader | None = None, browser: BrowserController | None = None) -> dict[str, ToolRegistry]:
     """Each agent gets its own isolated registry, so it can only touch its own tools."""
     reminders = reminders or ReminderStore()
     todos = todos or TodoStore()
+    upgrader = upgrader or SelfUpgrader()
+    browser = browser or BrowserController()
 
     files = ToolRegistry()
     files.register("list_files", list_files, "List files and folders inside the workspace.")
@@ -82,7 +97,42 @@ def build_registries(reminders: ReminderStore | None = None, todos: TodoStore | 
     productivity.register("start_focus_session", focus.start_focus_session, "Start a focus timer; close_distractions=true also closes chat/game/music apps.",
                           risky=lambda args: bool(args.get("close_distractions")))
 
+    web_browser = ToolRegistry()
+    web_browser.register("get_active_chrome_tab", get_active_chrome_tab, "Titles of tabs/videos open in the user's own Chrome/Edge windows.")
+    web_browser.register("browser_open", browser.browser_open, "Open a website in Appu's Chrome window.")
+    web_browser.register("youtube_search", browser.youtube_search, "Search YouTube; returns top videos.")
+    web_browser.register("youtube_play", browser.youtube_play, "Play a video by URL or by search words (top result).")
+    web_browser.register("youtube_related", browser.youtube_related, "Related videos for the video open in Appu's browser.")
+    web_browser.register("video_control", browser.video_control, "play, pause, toggle, mute, unmute, forward, back, next, fullscreen.")
+    web_browser.register("read_page", browser.read_page, "Read the current page's title, URL, and text.")
+    web_browser.register("click_text", browser.click_text, "Click a link/button by its visible text.")
+    web_browser.register("type_text", browser.type_text, "Type into the page's search/text box (Enter by default).")
+    web_browser.register("go_back", browser.go_back, "Browser back.")
+    web_browser.register("close_browser", browser.close_browser, "Close Appu's Chrome window.")
+
+    mail = ToolRegistry()
+    mail.register("list_unread_emails", email_tools.list_unread_emails, "Newest unread inbox emails.")
+    mail.register("search_emails", email_tools.search_emails, "Search mail with Gmail syntax (from:, subject:, newer_than:7d, has:attachment).")
+    mail.register("read_email", email_tools.read_email, "Read one email's text by id.")
+    mail.register("send_email", email_tools.send_email, "Send an email from the user's Gmail.", risky=True)
+
+    developer = ToolRegistry()
+    developer.register("start_self_upgrade", upgrader.start_self_upgrade, "Build+test a change to Appu's own code in an isolated branch (runs in background).")
+    developer.register("upgrade_status", upgrader.upgrade_status, "State of the current/last self-upgrade.")
+    developer.register("apply_upgrade", upgrader.apply_upgrade, "Install the tested upgrade and restart Appu (auto-rollback on failure).", risky=True)
+    developer.register("discard_upgrade", upgrader.discard_upgrade, "Throw away the pending upgrade.")
+    developer.register("git_status", git_status, "Branch, changed files, unpushed commits (repo='' means Appu).")
+    developer.register("git_commit", git_commit, "Stage all changes and commit with a message.", risky=True)
+    developer.register("git_push", git_push, "Push the current branch to origin.", risky=True)
+
+    operator = ToolRegistry()
+    operator.register("run_laptop_task", run_laptop_task, "Run an open-ended laptop task with full tools.", risky=True)
+
     return {
+        "browser_agent": web_browser,
+        "email_agent": mail,
+        "developer_agent": developer,
+        "operator_agent": operator,
         "file_agent": files,
         "system_agent": system,
         "web_agent": web,
@@ -92,11 +142,16 @@ def build_registries(reminders: ReminderStore | None = None, todos: TodoStore | 
     }
 
 
-def build_appu(reminders: ReminderStore | None = None, todos: TodoStore | None = None, brain=None) -> ManagerAgent:
-    """Assemble Appu: shared brain, isolated per-agent registries, memory, and skills."""
-    registries = build_registries(reminders, todos)
+def build_appu(reminders: ReminderStore | None = None, todos: TodoStore | None = None, brain=None,
+               notify=None) -> ManagerAgent:
+    """Assemble Appu: shared brain, isolated per-agent registries, memory, and skills.
+
+    `notify(title, message)` receives background events such as "upgrade ready".
+    """
+    registries = build_registries(reminders, todos, upgrader=SelfUpgrader(notify=notify))
     brain = brain or ClaudeCLIProvider()
-    agent_classes = [FileAgent, SystemAgent, WebAgent, SchedulerAgent, MediaAgent, ProductivityAgent]
+    agent_classes = [FileAgent, SystemAgent, WebAgent, BrowserAgent, EmailAgent, SchedulerAgent, MediaAgent,
+                     ProductivityAgent, DeveloperAgent, OperatorAgent]
     agents = {cls.name: cls(brain=brain, registry=registries[cls.name]) for cls in agent_classes}
     return ManagerAgent(brain=brain, agents=agents, memory=MemoryStore(), skills=SkillLoader())
 

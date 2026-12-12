@@ -1,3 +1,4 @@
+import os
 from datetime import datetime
 from pathlib import Path
 from backend.tools.search_tools import (
@@ -8,7 +9,7 @@ from backend.tools.search_tools import (
 )
 
 UPLOAD_DIR = PROJECT_ROOT / "workspace" / "uploads"
-MAX_UPLOAD_BYTES = 50 * 1024 * 1024  # 50 MB safety cap
+MAX_UPLOAD_BYTES = int(os.getenv("APPU_MAX_UPLOAD_MB", "1024")) * 1024 * 1024  # 1 GB default cap
 
 
 def _is_blocked_relative_path(relative_path: Path) -> bool:
@@ -108,24 +109,100 @@ def list_folder_files(folder: str = "workspace", limit: int = 30) -> dict:
     }
 
 
-def prepare_upload_path(original_filename: str) -> Path:
-    """Create a safe destination inside workspace/uploads/ without overwriting existing files."""
-    UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+HOME_ROOT = Path.home().resolve()
+WORKSPACE_ROOT = (PROJECT_ROOT / "workspace").resolve()
+
+# Folders under the user's home that uploads may NEVER land in. AppData covers the
+# Startup folder (auto-run on login), browser profiles, and app configs.
+BLOCKED_HOME_DIRS = {"appdata", ".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker", ".claude", ".config"}
+
+
+def _is_blocked_destination(folder: Path) -> str | None:
+    """Return a reason string if `folder` is not an allowed upload destination."""
+    resolved = folder.resolve()
+    if not resolved.is_relative_to(HOME_ROOT):
+        return f"Uploads must stay inside your user folder ({HOME_ROOT})."
+    rel_parts = resolved.relative_to(HOME_ROOT).parts
+    for part in rel_parts:
+        if part.lower() in BLOCKED_HOME_DIRS or part.startswith("."):
+            return f"'{part}' is a protected system/secret folder."
+    # Appu's own code and secrets are off-limits; only its workspace/ is writable
+    project = PROJECT_ROOT.resolve()
+    if resolved.is_relative_to(project) and not resolved.is_relative_to(WORKSPACE_ROOT):
+        return "Appu's own code folder is protected (use workspace/ instead)."
+    return None
+
+
+def resolve_upload_dir(destination: str = "", create: bool = True) -> Path:
+    """Turn a destination like 'Desktop/Projects', 'downloads', or 'C:/Users/HP/Music' into a safe folder.
+
+    Empty -> workspace/uploads. Shortcut names (workspace, desktop, documents, downloads) are accepted.
+    Relative paths are resolved against the user's home folder. Missing folders are created.
+    """
+    text = (destination or "").strip().strip('"')
+    if not text:
+        target = UPLOAD_DIR
+    else:
+        first, _, rest = text.replace("\\", "/").partition("/")
+        if first.lower() in APPROVED_FOLDERS:
+            target = APPROVED_FOLDERS[first.lower()] / rest
+        else:
+            candidate = Path(text).expanduser()
+            target = candidate if candidate.is_absolute() else HOME_ROOT / candidate
+
+    reason = _is_blocked_destination(target)
+    if reason:
+        raise PermissionError(f"Blocked: {reason}")
+    if target.exists() and not target.is_dir():
+        raise ValueError(f"'{target}' is a file, not a folder.")
+    if create:
+        target.mkdir(parents=True, exist_ok=True)
+    return target.resolve()
+
+
+def list_directories(path: str = "") -> dict:
+    """List sub-folders of an allowed folder, for the phone's destination picker."""
+    try:
+        folder = resolve_upload_dir(path, create=False) if path else HOME_ROOT
+    except (PermissionError, ValueError) as error:
+        return {"status": "error", "message": str(error)}
+    if not folder.exists():
+        return {"status": "error", "message": "Folder not found."}
+
+    children = []
+    for entry in sorted(folder.iterdir(), key=lambda p: p.name.lower()):
+        try:
+            if entry.is_dir() and _is_blocked_destination(entry) is None:
+                children.append(entry.name)
+        except OSError:
+            continue
+    parent = folder.parent if folder != HOME_ROOT and folder.parent.is_relative_to(HOME_ROOT) else None
+    return {
+        "status": "success",
+        "path": str(folder),
+        "relative": str(folder.relative_to(HOME_ROOT)) if folder != HOME_ROOT else "",
+        "parent": str(parent.relative_to(HOME_ROOT)) if parent and parent != HOME_ROOT else ("" if parent else None),
+        "folders": children[:200],
+    }
+
+
+def prepare_upload_path(original_filename: str, destination: str = "") -> Path:
+    """Create a safe destination file path without overwriting existing files."""
+    folder = resolve_upload_dir(destination)
 
     # Strip any folder paths sent by the client browser
     safe_name = Path(original_filename or "").name.strip()
     if not safe_name or safe_name.startswith(".") or safe_name.lower() in SKIP_FILES:
         raise ValueError("Invalid or hidden filename.")
 
-    destination = UPLOAD_DIR / safe_name
-    if destination.exists():
+    target = folder / safe_name
+    if target.exists():
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        destination = UPLOAD_DIR / f"{destination.stem}_{stamp}{destination.suffix}"
+        target = folder / f"{target.stem}_{stamp}{target.suffix}"
 
-    resolved_dest = destination.resolve()
-    if not resolved_dest.is_relative_to(UPLOAD_DIR.resolve()):
+    resolved_dest = target.resolve()
+    if resolved_dest.parent != folder:
         raise PermissionError("Blocked: invalid upload destination.")
-
     return resolved_dest
 
 

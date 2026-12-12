@@ -47,6 +47,11 @@ class NotificationHub:
         self._ids = itertools.count(1)
         self._lock = threading.Lock()
         self.desktop_toasts = desktop_toasts
+        self._subscribers: list = []
+
+    def subscribe(self, callback) -> None:
+        """Call `callback(item)` for every new notification (e.g. to speak it aloud)."""
+        self._subscribers.append(callback)
 
     def push(self, title: str, message: str, level: str = "info", speak: bool = True) -> dict:
         """Record an alert, show a desktop toast, and make it available to the UI."""
@@ -63,6 +68,11 @@ class NotificationHub:
         if self.desktop_toasts:
             show_windows_toast(title, message)
         print(f"[Notify:{level}] {title} - {message}")
+        for callback in list(self._subscribers):
+            try:
+                callback(item)
+            except Exception as error:
+                print(f"[Notify] subscriber failed: {error}")
         return item
 
     def since(self, after_id: int = 0) -> list[dict]:

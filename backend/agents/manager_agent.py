@@ -12,7 +12,7 @@ BUILTIN_AGENTS = {
     "direct": "Answer general questions, greetings, explanations, writing, or summaries of earlier results without using laptop or web tools.",
     "memory": "Save an important fact, decision, or preference permanently into long-term memory.",
     "skill_creator": "Teach Appu a NEW reusable routine/playbook when the user says 'learn this', 'remember how to', or 'create a skill/routine for'.",
-    "unsupported": "Use ONLY when the request needs a capability no agent has (e.g. sending email/WhatsApp, deleting files, buying things).",
+    "unsupported": "Use ONLY when no agent (including operator_agent) can reasonably do it, e.g. making purchases or messaging apps without an agent.",
 }
 
 YES_PATTERN = re.compile(r"^\s*(yes|y|yeah|yep|confirm(ed)?|do it|go ahead|proceed|ok(ay)?|sure|affirmative|approved?)\b", re.I)
@@ -27,7 +27,7 @@ The markdown content MUST follow this exact format:
 Summary: <one line describing when to use this skill>
 
 Instructions:
-1. <step that names which agent to use: web_agent, file_agent, system_agent, scheduler_agent, media_agent, productivity_agent, or direct>
+1. <step that names which agent to use: web_agent, browser_agent, email_agent, file_agent, system_agent, scheduler_agent, media_agent, productivity_agent, developer_agent, or direct>
 2. ...
 3. <how to format the final answer>
 Keep it under 15 lines. Name: 3-40 chars, lowercase letters/digits/underscores only."""

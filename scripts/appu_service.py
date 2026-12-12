@@ -1,5 +1,8 @@
+import json
+import os
 import socket
 import subprocess
+import urllib.request
 import sys
 import time
 from pathlib import Path
@@ -10,6 +13,7 @@ VENV_PYTHON = PROJECT_ROOT / ".venv" / "Scripts" / "python.exe"
 LOG_DIR = PROJECT_ROOT / "logs"
 LOG_FILE = LOG_DIR / "appu.log"
 PID_FILE = LOG_DIR / "appu.pid"
+UPGRADE_RESULT = LOG_DIR / "upgrade_result.json"
 
 HOST = "127.0.0.1"
 PORT = 8000
@@ -67,6 +71,7 @@ def start_appu() -> None:
             stdout=log_handle,
             stderr=subprocess.STDOUT,
             creationflags=flags,
+            env={**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"},
         )
 
     PID_FILE.write_text(str(proc.pid), encoding="utf-8")
@@ -98,8 +103,10 @@ def stop_appu() -> None:
     try:
         proc = psutil.Process(pid)
         if "python" in proc.name().lower():
+            me = os.getpid()
             for child in proc.children(recursive=True):
-                child.terminate()
+                if child.pid != me:  # A restart helper spawned by Appu must survive the stop
+                    child.terminate()
             proc.terminate()
             proc.wait(timeout=5)
             print(f"Appu stopped (PID {pid}).")
@@ -125,8 +132,54 @@ def status_appu() -> None:
         print("Status: OFFLINE")
 
 
+def is_healthy(timeout: float = 90) -> bool:
+    """Wait until /health answers 200, or give up after `timeout` seconds."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            with urllib.request.urlopen(f"http://{HOST}:{PORT}/health", timeout=3) as response:
+                if response.status == 200:
+                    return True
+        except OSError:
+            pass
+        time.sleep(1.5)
+    return False
+
+
+def restart_appu(rollback_to: str | None = None) -> None:
+    """Restart the background server. If it fails to boot and rollback_to is set, revert git and retry."""
+    time.sleep(2)  # Let the caller finish answering the request that triggered the restart
+    stop_appu()
+    for _ in range(20):
+        if not is_server_listening():
+            break
+        time.sleep(0.5)
+    start_appu()
+    if is_healthy():
+        result = {"status": "success", "message": "Upgrade installed and Appu restarted successfully."}
+    elif rollback_to:
+        stop_appu()
+        subprocess.run(["git", "reset", "--hard", "-q", rollback_to], cwd=str(PROJECT_ROOT))
+        start_appu()
+        ok = is_healthy()
+        result = {
+            "status": "rolled_back",
+            "message": "The upgrade failed to start, so I rolled back to the previous version."
+            + ("" if ok else " Appu still isn't responding; check logs/appu.log."),
+        }
+    else:
+        result = {"status": "error", "message": "Appu did not come back online. Check logs/appu.log."}
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    UPGRADE_RESULT.write_text(json.dumps(result), encoding="utf-8")
+    print(result["message"])
+
+
 if __name__ == "__main__":
     command = sys.argv[1].lower() if len(sys.argv) > 1 else "status"
+    if command == "restart":
+        target = sys.argv[sys.argv.index("--rollback-to") + 1] if "--rollback-to" in sys.argv else None
+        restart_appu(target)
+        sys.exit(0)
     if command == "start":
         start_appu()
     elif command == "stop":
@@ -134,4 +187,4 @@ if __name__ == "__main__":
     elif command == "status":
         status_appu()
     else:
-        print("Usage: python scripts/appu_service.py [start|stop|status]")
+        print("Usage: python scripts/appu_service.py [start|stop|status|restart]")

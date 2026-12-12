@@ -303,6 +303,15 @@
     .file-sub { font-size: 0.76rem; color: var(--muted); margin-top: 3px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .dl-btn { padding: 8px 12px; border: 1px solid var(--cyan); border-radius: 8px; background: transparent; color: var(--cyan); font-weight: 600; font-size: 0.8rem; cursor: pointer; white-space: nowrap; }
     .dl-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+    .dest-row { display: flex; align-items: center; gap: 8px; font-size: 0.8rem; color: var(--muted); }
+    #dest-label { color: var(--cyan); flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; direction: rtl; text-align: left; }
+    #dest-picker { display: none; border: 1px solid var(--line); border-radius: 10px; background: #071120; padding: 10px; flex-direction: column; gap: 8px; }
+    #dest-picker.open { display: flex; }
+    #dest-path { font-size: 0.78rem; color: var(--cyan); word-break: break-all; }
+    #dest-folders { max-height: 220px; overflow-y: auto; display: flex; flex-direction: column; gap: 4px; }
+    .folder-item { text-align: left; padding: 7px 10px; border-radius: 8px; border: 1px solid transparent; background: var(--panel); color: var(--text); font-size: 0.82rem; cursor: pointer; }
+    .folder-item:hover { border-color: var(--cyan); }
+    .picker-actions { display: flex; gap: 8px; flex-wrap: wrap; }
     .empty-state { text-align: center; color: var(--muted); font-size: 0.88rem; padding: 28px 12px; }
 
     /* ---------- Lock screen ---------- */
@@ -360,6 +369,7 @@
       <div class="core-wrap">
         <div id="core" class="core" title="Tap to talk"><div class="ring r1"></div><div class="ring r2"></div><div class="ring r3"></div><div class="ring r4"></div><div class="heart"></div></div>
         <div id="core-label" class="core-label">Standing by</div>
+        <div id="desktop-voice" class="meta"></div>
       </div>
 
       <section class="hud-card">
@@ -415,7 +425,26 @@
         <div class="upload-row">
           <input id="upload-input" type="file" hidden />
           <button id="upload-btn" class="primary-btn" type="button">+ UPLOAD TO LAPTOP</button>
-          <span id="upload-status">Uploads save to workspace/uploads/</span>
+          <span id="upload-status"></span>
+        </div>
+        <div class="dest-row">
+          <span>Save to:</span><span id="dest-label">workspace/uploads</span>
+          <button id="dest-change" class="chip" type="button">Change</button>
+        </div>
+        <div id="dest-picker">
+          <div class="picker-actions">
+            <button class="chip" type="button" data-dest="">Workspace uploads</button>
+            <button class="chip" type="button" data-dest="desktop">Desktop</button>
+            <button class="chip" type="button" data-dest="documents">Documents</button>
+            <button class="chip" type="button" data-dest="downloads">Downloads</button>
+          </div>
+          <div id="dest-path"></div>
+          <div id="dest-folders"></div>
+          <div class="picker-actions">
+            <button id="dest-up" class="chip" type="button">⬆ Up</button>
+            <button id="dest-new" class="chip" type="button">+ New folder</button>
+            <button id="dest-use" class="primary-btn" type="button">USE THIS FOLDER</button>
+          </div>
         </div>
         <form id="file-search-form" class="search-row">
           <input id="file-search-input" type="text" placeholder="Search laptop files (e.g. CD, pdf, notes)..." autocomplete="off" />
@@ -970,6 +999,8 @@
         if (s.disk) setGauge("g-disk", s.disk.percent, `${Math.round(s.disk.free_gb)}G`, s.disk.free_gb < 10 ? "crit" : s.disk.free_gb < 20 ? "warn" : "");
 
         renderReminders(s.reminders || []);
+        const dv = s.voice || {};
+        $("desktop-voice").textContent = dv.state === "off" ? "Desktop voice off" : dv.error ? `Desktop voice: ${dv.error}` : `Desktop voice: ${dv.muted ? "muted" : dv.state} · say "${assistantName}, ..."`;
         $("todo-count").textContent = s.open_todos ? `${s.open_todos} open todo${s.open_todos === 1 ? "" : "s"}` : "Todo list clear.";
       } catch {
         statusDot.classList.add("offline");
@@ -1130,7 +1161,7 @@
       const formData = new FormData();
       formData.append("file", file);
       try {
-        const res = await fetch("/files/upload", { method: "POST", headers: { "X-Appu-Pin": pin }, body: formData });
+        const res = await fetch(`/files/upload?dest=${encodeURIComponent(uploadDest)}`, { method: "POST", headers: { "X-Appu-Pin": pin }, body: formData });
         if (res.status === 401) return showLock("Session locked. Please re-enter your PIN.");
         const data = await res.json();
         uploadStatus.textContent = res.ok ? `Saved to ${data.saved_to} (${data.size_kb} KB)` : `Upload failed: ${data.detail || "Unknown error"}`;
@@ -1141,6 +1172,67 @@
         uploadInput.value = "";
       }
     });
+
+    /* ---------- Upload destination picker ---------- */
+    let uploadDest = localStorage.getItem("appu_upload_dest") || "";
+    let browsing = { relative: "", parent: null };
+    const destLabel = $("dest-label"), destPicker = $("dest-picker"), destFolders = $("dest-folders"), destPath = $("dest-path");
+    const showDest = () => { destLabel.textContent = uploadDest ? `~/${uploadDest}` : "workspace/uploads"; };
+    showDest();
+
+    async function browseDirs(path) {
+      const pin = getPin();
+      if (!pin) return showLock("Please unlock first.");
+      destFolders.innerHTML = '<div class="empty">Loading...</div>';
+      try {
+        const res = await fetch(`/files/dirs?path=${encodeURIComponent(path)}`, { headers: { "X-Appu-Pin": pin } });
+        if (res.status === 401) return showLock("Session locked. Please re-enter your PIN.");
+        const data = await res.json();
+        if (!res.ok) { destFolders.textContent = data.detail || "Folder not allowed."; return; }
+        browsing = data;
+        destPath.textContent = data.path;
+        destFolders.innerHTML = "";
+        if (!data.folders.length) destFolders.innerHTML = '<div class="empty">No sub-folders.</div>';
+        for (const name of data.folders) {
+          const item = document.createElement("button");
+          item.type = "button";
+          item.className = "folder-item";
+          item.textContent = `📁 ${name}`;
+          item.addEventListener("click", () => browseDirs(data.relative ? `${data.relative}/${name}` : name));
+          destFolders.appendChild(item);
+        }
+      } catch { destFolders.textContent = "Could not load folders."; }
+    }
+
+    $("dest-change").addEventListener("click", () => {
+      destPicker.classList.toggle("open");
+      if (destPicker.classList.contains("open")) browseDirs(uploadDest || "");
+    });
+    $("dest-up").addEventListener("click", () => { if (browsing.parent !== null) browseDirs(browsing.parent); });
+    $("dest-use").addEventListener("click", () => {
+      uploadDest = browsing.relative || "";
+      localStorage.setItem("appu_upload_dest", uploadDest);
+      showDest();
+      destPicker.classList.remove("open");
+    });
+    $("dest-new").addEventListener("click", () => {
+      const name = (prompt("New folder name:") || "").trim();
+      if (!name || /[\/:*?"<>|]/.test(name)) return;
+      const target = browsing.relative ? `${browsing.relative}/${name}` : name;
+      uploadDest = target;
+      localStorage.setItem("appu_upload_dest", uploadDest);
+      showDest();
+      destPicker.classList.remove("open");
+      uploadStatus.textContent = `Folder will be created on first upload: ~/${target}`;
+    });
+    destPicker.querySelectorAll(".chip[data-dest]").forEach((chip) => chip.addEventListener("click", () => {
+      if (!chip.dataset.dest) {
+        uploadDest = "";
+        localStorage.setItem("appu_upload_dest", "");
+        showDest();
+        destPicker.classList.remove("open");
+      } else browseDirs(chip.dataset.dest);
+    }));
 
     verifyStoredPin();
   </script>

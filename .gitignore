@@ -15,3 +15,5 @@ database/*.tmp
 workspace/*
 /memory/
 logs/
+# Appu's dedicated Chrome profile (logins/cookies)
+browser_profile/
