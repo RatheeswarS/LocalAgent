@@ -1,0 +1,114 @@
+import json
+from typing import Callable
+
+from backend.core.persona import assistant_name, now_text, user_title
+from backend.tools.registry import ToolRegistry
+
+Emit = Callable[[dict], None] | None
+
+MAX_RESULT_CHARS = 3000  # Keep each observation small so prompts stay fast
+
+
+def parse_json_object(raw_text: str) -> dict:
+    """Safely extract the first-to-last JSON object from an AI text reply."""
+    text = (raw_text or "").strip()
+    start = text.find("{")
+    end = text.rfind("}")
+    if start == -1 or end == -1:
+        raise ValueError(f"No JSON object found in reply: {text[:150]}")
+    return json.loads(text[start : end + 1])
+
+
+class ConfirmationRequired(Exception):
+    """Raised when an agent wants to run a risky tool. The Manager asks the user first."""
+
+    def __init__(self, agent_name: str, registry: ToolRegistry, tool: str, arguments: dict):
+        self.agent_name = agent_name
+        self.registry = registry
+        self.tool = tool
+        self.arguments = arguments
+        super().__init__(f"{agent_name} wants to run {tool}({arguments})")
+
+
+class BaseAgent:
+    """Shared Think -> Act -> Observe loop. Subclasses only define name, role, and rules."""
+
+    name = "agent"
+    description = "Generic specialist agent."
+    role = "You are one of Appu's specialist agents."
+    extra_rules: list[str] = []
+    max_steps = 10
+
+    def __init__(self, brain, registry: ToolRegistry, max_steps: int | None = None):
+        self.brain = brain
+        self.registry = registry
+        if max_steps is not None:
+            self.max_steps = max_steps
+
+    def build_system_prompt(self) -> str:
+        rules = [
+            "Reply with ONLY a single valid JSON object. No markdown, no extra text.",
+            'To run a tool, reply exactly: {"action": "use_tool", "tool": "tool_name", "arguments": {"param": "value"}} (use {} when a tool takes no parameters).',
+            'When the task is complete, reply exactly: {"action": "final_answer", "message": "Clear summary for the user."}',
+            "Never guess results or pretend an action happened. Call the tool and report what it actually returned.",
+            "If a tool result has status 'error', either fix the arguments and retry once, or explain the problem in your final_answer.",
+            f"Write the final_answer message as {assistant_name()} speaking to the user: calm, concise, occasionally addressing them as '{user_title()}'.",
+            *self.extra_rules,
+        ]
+        numbered = "\n".join(f"{i}. {rule}" for i, rule in enumerate(rules, start=1))
+        return (
+            f"{self.role}\n\n"
+            f"Current time: {now_text()}\n\n"
+            f"You can ONLY act through these approved tools:\n{self.registry.describe()}\n\n"
+            f"RULES:\n{numbered}\n"
+        )
+
+    def run(self, user_request: str, emit: Emit = None) -> str:
+        """Execute a request step-by-step until a final answer or the step limit."""
+        notify = emit or (lambda event: None)
+        system_prompt = self.build_system_prompt()
+        history: list[str] = []
+
+        for step in range(1, self.max_steps + 1):
+            prompt = f"User request: {user_request}\n"
+            if history:
+                prompt += "\nWork completed so far:\n" + "\n".join(history)
+            prompt += "\n\nDecide your next JSON action:"
+
+            print(f"[{self.name} step {step}] thinking...")
+            notify({"type": "thinking", "agent": self.name, "step": step})
+            response = self.brain.ask(prompt, system_prompt=system_prompt)
+
+            if response["status"] != "success":
+                return f"Brain error: {response['message']}"
+
+            try:
+                decision = parse_json_object(response["reply"])
+            except (ValueError, json.JSONDecodeError) as error:
+                history.append(f"Step {step}: Your last reply was not valid JSON ({error}). Reply with one JSON object only.")
+                continue
+
+            action = decision.get("action")
+            if action == "final_answer":
+                return decision.get("message", "Task completed.")
+
+            if action != "use_tool":
+                history.append(f"Step {step}: Unknown action {action!r}. Use 'use_tool' or 'final_answer'.")
+                continue
+
+            tool_name = decision.get("tool", "")
+            arguments = decision.get("arguments") or {}
+            print(f"[{self.name} step {step}] tool: {tool_name}({arguments})")
+            notify({"type": "tool", "agent": self.name, "step": step, "tool": tool_name, "arguments": arguments})
+
+            result = self.registry.execute(tool_name, arguments)
+            if result.get("status") == "needs_confirmation":
+                raise ConfirmationRequired(self.name, self.registry, tool_name, arguments)
+
+            notify({"type": "tool_result", "agent": self.name, "step": step, "tool": tool_name, "status": result.get("status")})
+            result_text = json.dumps(result, ensure_ascii=False, default=str)
+            if len(result_text) > MAX_RESULT_CHARS:
+                result_text = result_text[:MAX_RESULT_CHARS] + "...(truncated)"
+            history.append(f"Step {step}: Called {tool_name}({arguments}) -> Result: {result_text}")
+
+        return "Stopped: reached the maximum step limit without finishing."

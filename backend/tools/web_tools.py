@@ -1,15 +1,23 @@
 from html.parser import HTMLParser
 import ipaddress
+import json
 import re
 import socket
 import ssl
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 from urllib.request import Request, urlopen
 import certifi
 from ddgs import DDGS
 
 USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppuLocalAssistant/1.0"
 MAX_DOWNLOAD_BYTES = 500_000  # 500 KB cap per webpage
+
+
+def _ssl_context() -> ssl.SSLContext:
+    """Trust Windows' certificate store (incl. antivirus/corporate CAs) plus certifi's bundle."""
+    context = ssl.create_default_context()
+    context.load_verify_locations(cafile=certifi.where())
+    return context
 
 
 class _ReadableTextParser(HTMLParser):
@@ -124,6 +132,67 @@ def news_search(query: str, max_results: int = 5) -> dict:
     }
 
 
+WEATHER_CODES = {
+    0: "Clear sky", 1: "Mainly clear", 2: "Partly cloudy", 3: "Overcast", 45: "Fog", 48: "Freezing fog",
+    51: "Light drizzle", 53: "Drizzle", 55: "Heavy drizzle", 61: "Light rain", 63: "Rain", 65: "Heavy rain",
+    71: "Light snow", 73: "Snow", 75: "Heavy snow", 80: "Rain showers", 81: "Heavy showers",
+    82: "Violent showers", 95: "Thunderstorm", 96: "Thunderstorm with hail", 99: "Severe thunderstorm",
+}
+
+
+def _get_json(url: str) -> dict:
+    ssl_context = _ssl_context()
+    with urlopen(Request(url, headers={"User-Agent": USER_AGENT}), timeout=10, context=ssl_context) as response:
+        return json.loads(response.read(MAX_DOWNLOAD_BYTES).decode("utf-8", errors="replace"))
+
+
+def get_weather(location: str) -> dict:
+    """Current weather + 2-day forecast for a city via Open-Meteo (no API key)."""
+    place = (location or "").strip()
+    if not place:
+        return {"status": "error", "message": "Please provide a city name (e.g. 'Chennai')."}
+    try:
+        geo = _get_json(
+            "https://geocoding-api.open-meteo.com/v1/search?count=1&language=en&format=json&name=" + quote(place)
+        )
+        if not geo.get("results"):
+            return {"status": "error", "message": f"Couldn't find a place called '{place}'."}
+        spot = geo["results"][0]
+        data = _get_json(
+            "https://api.open-meteo.com/v1/forecast"
+            f"?latitude={spot['latitude']}&longitude={spot['longitude']}&timezone=auto&forecast_days=2"
+            "&current=temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m"
+            "&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max,weather_code"
+        )
+    except Exception as error:
+        return {"status": "error", "message": f"Weather lookup failed: {error}"}
+
+    try:
+        now, daily = data["current"], data["daily"]
+        forecast = [
+            {
+                "date": daily["time"][i],
+                "min_c": daily["temperature_2m_min"][i],
+                "max_c": daily["temperature_2m_max"][i],
+                "summary": WEATHER_CODES.get(daily["weather_code"][i], "Unknown"),
+                "rain_chance_percent": daily["precipitation_probability_max"][i],
+            }
+            for i in range(len(daily["time"]))
+        ]
+        return {
+            "status": "success",
+            "location": ", ".join(p for p in (spot.get("name"), spot.get("admin1"), spot.get("country")) if p),
+            "temperature_c": now["temperature_2m"],
+            "feels_like_c": now["apparent_temperature"],
+            "condition": WEATHER_CODES.get(now["weather_code"], "Unknown"),
+            "humidity_percent": now["relative_humidity_2m"],
+            "wind_kmph": now["wind_speed_10m"],
+            "forecast": forecast,
+        }
+    except (KeyError, IndexError, TypeError) as error:
+        return {"status": "error", "message": f"Unexpected weather data format: {error}"}
+
+
 def fetch_webpage(url: str, max_chars: int = 4000) -> dict:
     """Safely download a public webpage and extract clean readable text."""
     try:
@@ -131,7 +200,7 @@ def fetch_webpage(url: str, max_chars: int = 4000) -> dict:
     except (ValueError, PermissionError) as error:
         return {"status": "error", "message": str(error)}
 
-    ssl_context = ssl.create_default_context(cafile=certifi.where())
+    ssl_context = _ssl_context()
     request = Request(safe_url, headers={"User-Agent": USER_AGENT})
     try:
         with urlopen(request, timeout=10, context=ssl_context) as response:

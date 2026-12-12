@@ -1,4 +1,7 @@
+import re
 from pathlib import Path
+
+SKILL_NAME_PATTERN = re.compile(r"[a-z0-9_]{3,40}")
 
 # Store reusable Markdown playbooks in Appu/skills/ (separate from code in backend/skills/)
 SKILLS_ROOT = Path(__file__).resolve().parent.parent.parent / "skills"
@@ -72,6 +75,26 @@ class SkillLoader:
             return None
 
         return target.read_text(encoding="utf-8").strip()
+
+    def save_skill(self, skill_name: str, content: str) -> dict:
+        """Save a NEW skill playbook. Names are lowercase snake_case; existing skills are never overwritten."""
+        clean_name = (skill_name or "").strip().lower().removesuffix(".md")
+        if not SKILL_NAME_PATTERN.fullmatch(clean_name):
+            return {"status": "error", "message": "Skill name must be 3-40 chars of lowercase letters, digits, or underscores."}
+        body = (content or "").strip()
+        if "summary:" not in body.lower() or len(body) < 40:
+            return {"status": "error", "message": "Skill content must include a 'Summary:' line and instructions."}
+        if len(body) > 8000:
+            return {"status": "error", "message": "Skill content is too long (8000 chars max)."}
+
+        target = (SKILLS_ROOT / f"{clean_name}.md").resolve()
+        if not target.is_relative_to(SKILLS_ROOT.resolve()):
+            return {"status": "error", "message": "Invalid skill path."}
+        if target.exists():
+            return {"status": "error", "message": f"A skill named '{clean_name}' already exists."}
+
+        target.write_text(body + "\n", encoding="utf-8")
+        return {"status": "success", "message": f"Learned new skill '{clean_name}'.", "name": clean_name}
 
 
 # Independent self-test: create starter skills and print the catalog

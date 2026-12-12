@@ -1,107 +1,108 @@
 import json
-from backend.agents.file_agent import FileAgent
-from backend.agents.system_agent import SystemAgent
-from backend.agents.web_agent import WebAgent
-from backend.memory.memory_store import MemoryStore
-from backend.providers.claude_cli import ClaudeCLIProvider
-from backend.skills.skill_loader import SkillLoader
-from backend.tools.file_tools import list_files, read_file, write_file
-from backend.tools.registry import ToolRegistry
-from backend.tools.search_tools import list_approved_folders, search_laptop_files
-from backend.tools.system_tools import (
-    get_system_status,
-    list_approved_apps,
-    open_app,
-    open_url,
-)
-from backend.tools.web_tools import fetch_webpage, news_search, web_search
+import re
+import threading
+import time
+from collections import deque
 
-AGENT_DIRECTORY = {
-    "direct": "Answer general questions, greetings, summaries, or explanations without using laptop or web tools.",
-    "file_agent": "List, read, and create text or markdown files inside Appu's approved workspace.",
-    "system_agent": "Open approved Windows apps (calculator, notepad, chrome, edge, vscode, explorer, paint, settings), open http/https URLs in the browser, check live laptop battery/CPU/RAM/disk status, or search for files across approved laptop folders (workspace, Desktop, Documents, Downloads).",
-    "web_agent": "Search the live web, check recent news, and read public webpages to answer up-to-date or research questions.",
-    "memory": "Save a new important fact, decision, or preference permanently into Appu's long-term memory.",
-    "unsupported": "Use ONLY when the request requires a capability Appu does not have yet (e.g., email, WhatsApp, or deleting files).",
+from backend.agents.base_agent import BaseAgent, ConfirmationRequired, Emit, parse_json_object
+from backend.core.persona import assistant_name, now_text, persona_prompt, user_title
+
+# Built-in "agents" the Manager handles itself (no tool loop)
+BUILTIN_AGENTS = {
+    "direct": "Answer general questions, greetings, explanations, writing, or summaries of earlier results without using laptop or web tools.",
+    "memory": "Save an important fact, decision, or preference permanently into long-term memory.",
+    "skill_creator": "Teach Appu a NEW reusable routine/playbook when the user says 'learn this', 'remember how to', or 'create a skill/routine for'.",
+    "unsupported": "Use ONLY when the request needs a capability no agent has (e.g. sending email/WhatsApp, deleting files, buying things).",
 }
 
-PLANNER_SYSTEM_PROMPT = f"""You are Appu's Manager (Orchestrator) Agent.
-Your job is to understand the user's request, break it into clear subtasks, and assign each subtask to the right agent.
+YES_PATTERN = re.compile(r"^\s*(yes|y|yeah|yep|confirm(ed)?|do it|go ahead|proceed|ok(ay)?|sure|affirmative|approved?)\b", re.I)
+NO_PATTERN = re.compile(r"^\s*(no|n|nope|cancel|stop|abort|don'?t|never ?mind|negative|deny)\b", re.I)
+CONFIRMATION_TTL_SECONDS = 120
+MAX_TURN_CHARS = 500
 
-Available agents:
-{json.dumps(AGENT_DIRECTORY, indent=2)}
+SKILL_CREATOR_PROMPT = """You write reusable skill playbooks for a personal AI assistant.
+Reply with ONLY one JSON object: {"name": "snake_case_name", "content": "markdown"}
+The markdown content MUST follow this exact format:
+# Skill: <snake_case_name>
+Summary: <one line describing when to use this skill>
 
-RULES:
-1. Reply with ONLY a single valid JSON object. No markdown, no extra text.
-2. Use this exact JSON structure:
-{{
-  "goal": "Short summary of the user's request",
-  "skill": "exact_skill_name_or_null",
-  "subtasks": [
-    {{
-      "id": 1,
-      "agent": "direct | file_agent | system_agent | web_agent | memory | unsupported",
-      "instruction": "Clear, specific task instruction for that agent"
-    }}
-  ]
-}}
-3. Keep simple requests to 1 subtask. Break complex multi-part requests into ordered subtasks (e.g., web_agent to research -> file_agent to save a briefing).
-4. For "memory" subtasks, write ONLY the clean fact or preference to save as the instruction.
-5. If one of the Available Skills matches the user's request, set "skill" to its exact name; otherwise set "skill" to null.
-6. Never pretend a capability exists if it is not in Available agents; assign it to "unsupported".
-"""
-
-DIRECT_SYSTEM_PROMPT = (
-    "You are Appu, a helpful local Windows personal AI assistant. "
-    "Use the user's saved memory and any provided skill playbook naturally, and answer clearly and concisely."
-)
+Instructions:
+1. <step that names which agent to use: web_agent, file_agent, system_agent, scheduler_agent, media_agent, productivity_agent, or direct>
+2. ...
+3. <how to format the final answer>
+Keep it under 15 lines. Name: 3-40 chars, lowercase letters/digits/underscores only."""
 
 
-def parse_json_object(raw_text: str) -> dict:
-    """Safely extract a JSON object from the AI's text reply."""
-    text = raw_text.strip()
-    start = text.find("{")
-    end = text.rfind("}")
-    if start == -1 or end == -1:
-        raise ValueError(f"No JSON object found in reply: {text[:150]}")
-    return json.loads(text[start : end + 1])
+def _short(text: str, limit: int = MAX_TURN_CHARS) -> str:
+    text = (text or "").strip()
+    return text if len(text) <= limit else text[:limit] + "..."
 
 
 class ManagerAgent:
-    """Central orchestrator that plans, loads skills, delegates, tracks, and remembers tasks."""
+    """Central orchestrator: plans, routes to agents, gates risky actions, and remembers context."""
 
-    def __init__(
-        self,
-        brain: ClaudeCLIProvider,
-        file_agent: FileAgent,
-        system_agent: SystemAgent | None = None,
-        web_agent: WebAgent | None = None,
-        memory: MemoryStore | None = None,
-        skills: SkillLoader | None = None,
-    ):
+    def __init__(self, brain, agents: dict[str, BaseAgent], memory=None, skills=None, context_turns: int = 6):
         self.brain = brain
-        self.file_agent = file_agent
-        self.system_agent = system_agent
-        self.web_agent = web_agent
+        self.agents = agents
         self.memory = memory
         self.skills = skills
+        self.recent_turns: deque[tuple[str, str]] = deque(maxlen=context_turns)
+        self.pending: dict | None = None
+        self._lock = threading.Lock()
 
-    def create_plan(
-        self,
-        user_request: str,
-        memory_context: str = "",
-        skills_catalog: str = "",
-    ) -> dict:
-        """Turn a natural-language request into a tracked execution plan."""
+    # ---------- prompts ----------
+
+    def agent_directory(self) -> dict[str, str]:
+        directory = {"direct": BUILTIN_AGENTS["direct"]}
+        directory.update({name: agent.description for name, agent in self.agents.items()})
+        directory.update({k: v for k, v in BUILTIN_AGENTS.items() if k != "direct"})
+        return directory
+
+    def planner_prompt(self) -> str:
+        names = " | ".join(self.agent_directory())
+        return f"""You are the Manager (orchestrator) of {assistant_name()}, a personal AI assistant on the user's Windows laptop.
+Understand the user's request, break it into clear subtasks, and assign each to the right agent.
+
+Current time: {now_text()}
+
+Available agents:
+{json.dumps(self.agent_directory(), indent=2)}
+
+RULES:
+1. Reply with ONLY a single valid JSON object. No markdown, no extra text.
+2. Use this exact structure:
+{{
+  "goal": "Short summary of the user's request",
+  "skill": "exact_skill_name_or_null",
+  "subtasks": [{{"id": 1, "agent": "{names}", "instruction": "Clear, self-contained instruction"}}]
+}}
+3. Keep simple requests to 1 subtask. Split multi-part requests into ordered subtasks; later subtasks automatically receive earlier results.
+4. Use the Recent conversation to resolve references like "it", "that file", "do the same again".
+5. For "memory" subtasks, the instruction is ONLY the clean fact to save.
+6. For "skill_creator" subtasks, the instruction describes the routine to learn in detail.
+7. If an Available Skill matches, set "skill" to its exact name; otherwise null. When a skill is used, follow its steps as subtasks.
+8. Never pretend a capability exists. Use "unsupported" when no agent can do it.
+"""
+
+    def conversation_block(self) -> str:
+        if not self.recent_turns:
+            return ""
+        lines = [f"User: {user}\n{assistant_name()}: {reply}" for user, reply in self.recent_turns]
+        return "Recent conversation (oldest first):\n" + "\n".join(lines)
+
+    # ---------- planning ----------
+
+    def create_plan(self, user_request: str, memory_context: str = "", skills_catalog: str = "") -> dict:
         prompt = ""
         if memory_context:
             prompt += f"Known memory about the user:\n{memory_context}\n\n"
         if skills_catalog:
             prompt += f"Available Skills:\n{skills_catalog}\n\n"
+        if convo := self.conversation_block():
+            prompt += f"{convo}\n\n"
         prompt += f"User request: {user_request}\n\nCreate the JSON execution plan:"
 
-        response = self.brain.ask(prompt, system_prompt=PLANNER_SYSTEM_PROMPT)
-
+        response = self.brain.ask(prompt, system_prompt=self.planner_prompt())
         if response["status"] != "success":
             return {"status": "error", "message": response["message"]}
 
@@ -110,152 +111,219 @@ class ManagerAgent:
         except (ValueError, json.JSONDecodeError) as error:
             return {"status": "error", "message": f"Invalid plan JSON: {error}"}
 
-        for subtask in plan.get("subtasks", []):
+        subtasks = plan.get("subtasks")
+        if not isinstance(subtasks, list) or not subtasks:
+            subtasks = [{"id": 1, "agent": "direct", "instruction": user_request}]
+        for index, subtask in enumerate(subtasks, start=1):
+            subtask.setdefault("id", index)
             subtask["status"] = "pending"
             subtask["output"] = None
-
+        plan["subtasks"] = subtasks
         return {"status": "success", "plan": plan}
 
-    def handle_request(self, user_request: str) -> dict:
-        """Plan a request with memory and skills, run each subtask, and log the conversation."""
-        print(f"\n[Manager] Planning request: {user_request}")
-        memory_context = self.memory.load_context() if self.memory else ""
-        skills_catalog = self.skills.load_catalog() if self.skills else ""
+    # ---------- confirmation gate ----------
 
-        plan_result = self.create_plan(
-            user_request,
-            memory_context=memory_context,
-            skills_catalog=skills_catalog,
+    @staticmethod
+    def describe_action(tool: str, arguments: dict) -> str:
+        args = ", ".join(f"{k}={v!r}" for k, v in arguments.items()) or "no arguments"
+        return f"{tool} ({args})"
+
+    def _handle_pending(self, user_request: str, emit) -> dict | None:
+        """If a risky action is waiting, treat this message as yes/no. Returns a report or None."""
+        pending = self.pending
+        if not pending:
+            return None
+        self.pending = None
+
+        if time.time() - pending["created"] > CONFIRMATION_TTL_SECONDS:
+            return None  # Expired: treat the message as a brand-new request
+        if YES_PATTERN.match(user_request):
+            result = pending["registry"].execute(pending["tool"], pending["arguments"], confirmed=True)
+            ok = result.get("status") == "success"
+            answer = result.get("message") or ("Done." if ok else "That didn't work.")
+            if ok:
+                answer = f"Confirmed, {user_title()}. {answer}"
+            emit({"type": "subtask", "id": 1, "agent": pending["agent"], "status": "completed" if ok else "failed"})
+            return self._finish(user_request, answer, goal="Confirmed action", subtasks=[
+                {"id": 1, "agent": pending["agent"], "status": "completed" if ok else "failed", "output": answer}
+            ])
+        if NO_PATTERN.match(user_request):
+            answer = f"Understood, {user_title()}. I've cancelled that: {pending['description']}."
+            return self._finish(user_request, answer, goal="Cancelled action", subtasks=[])
+        return None  # Anything else: drop the pending action and handle normally
+
+    # ---------- built-in agents ----------
+
+    def _run_direct(self, instruction: str, memory_context: str) -> tuple[str, str]:
+        parts = []
+        if memory_context:
+            parts.append(f"Known memory about the user:\n{memory_context}")
+        if convo := self.conversation_block():
+            parts.append(convo)
+        parts.append(instruction)
+        reply = self.brain.ask("\n\n".join(parts), system_prompt=persona_prompt())
+        if reply["status"] == "success":
+            return reply["reply"], "completed"
+        return f"Error: {reply['message']}", "failed"
+
+    def _run_skill_creator(self, instruction: str) -> tuple[str, str]:
+        if not self.skills:
+            return "Skill library is not connected.", "failed"
+        reply = self.brain.ask(f"Routine to learn:\n{instruction}", system_prompt=SKILL_CREATOR_PROMPT)
+        if reply["status"] != "success":
+            return f"Error: {reply['message']}", "failed"
+        try:
+            data = parse_json_object(reply["reply"])
+        except (ValueError, json.JSONDecodeError) as error:
+            return f"Could not write the skill: {error}", "failed"
+        saved = self.skills.save_skill(str(data.get("name", "")), str(data.get("content", "")))
+        if saved["status"] == "success":
+            return f"{saved['message']} Just ask for it by name or describe the task, {user_title()}.", "completed"
+        return saved["message"], "failed"
+
+    def synthesize(self, user_request: str, subtasks: list[dict]) -> str:
+        """Merge every subtask's output into one coherent reply in Appu's voice."""
+        results = "\n\n".join(
+            f"[{s['agent']} - {s['status']}]\n{s.get('output') or ''}" for s in subtasks
         )
-        if plan_result["status"] != "success":
-            return {"status": "error", "final_answer": plan_result["message"], "plan": None}
+        prompt = (
+            f"The user asked: {user_request}\n\n"
+            f"Your agents produced these results:\n{results}\n\n"
+            "Write the single final reply to the user. Combine the results, keep source URLs and file names, "
+            "mention anything that failed. Do not mention internal agent names."
+        )
+        reply = self.brain.ask(prompt, system_prompt=persona_prompt())
+        if reply["status"] == "success" and reply["reply"].strip():
+            return reply["reply"].strip()
+        return "\n\n".join(s.get("output") or "" for s in subtasks)
 
-        plan = plan_result["plan"]
-        subtasks = plan.get("subtasks", [])
+    # ---------- main entry ----------
 
-        skill_name = plan.get("skill")
-        skill_text = self.skills.get_skill(skill_name) if self.skills else None
-        if skill_text:
-            print(f"[Manager] Loaded skill playbook: {skill_name}")
-
-        completed_results: list[str] = []
-
-        for subtask in subtasks:
-            step_id = subtask.get("id")
-            agent_name = subtask.get("agent")
-            instruction = subtask.get("instruction", "")
-
-            subtask["status"] = "running"
-            print(f"\n[Manager] Subtask {step_id} -> {agent_name}: {instruction}")
-
-            full_instruction = instruction
-            if skill_text:
-                full_instruction = (
-                    f"Follow this skill playbook closely:\n{skill_text}\n\n"
-                    f"Your current task:\n{full_instruction}"
-                )
-            if completed_results:
-                context_block = "\n".join(completed_results)
-                full_instruction = (
-                    f"Results from earlier subtasks:\n{context_block}\n\n"
-                    f"{full_instruction}"
-                )
-
-            if agent_name == "file_agent":
-                output = self.file_agent.run(full_instruction)
-                subtask["status"] = "completed"
-            elif agent_name == "system_agent":
-                if self.system_agent:
-                    output = self.system_agent.run(full_instruction)
-                    subtask["status"] = "completed"
-                else:
-                    output = "System Agent is not connected."
-                    subtask["status"] = "failed"
-            elif agent_name == "web_agent":
-                if self.web_agent:
-                    output = self.web_agent.run(full_instruction)
-                    subtask["status"] = "completed"
-                else:
-                    output = "Web Agent is not connected."
-                    subtask["status"] = "failed"
-            elif agent_name == "memory":
-                if self.memory:
-                    saved = self.memory.save_fact(instruction)
-                    output = saved["message"]
-                    subtask["status"] = "completed" if saved["status"] == "success" else "failed"
-                else:
-                    output = "Memory store is not connected."
-                    subtask["status"] = "failed"
-            elif agent_name == "direct":
-                direct_prompt = (
-                    f"Known memory about the user:\n{memory_context}\n\n{full_instruction}"
-                    if memory_context
-                    else full_instruction
-                )
-                reply = self.brain.ask(direct_prompt, system_prompt=DIRECT_SYSTEM_PROMPT)
-                if reply["status"] == "success":
-                    output = reply["reply"]
-                    subtask["status"] = "completed"
-                else:
-                    output = f"Error: {reply['message']}"
-                    subtask["status"] = "failed"
-            elif agent_name == "unsupported":
-                output = f"Not supported yet: {instruction}"
-                subtask["status"] = "completed"
-            else:
-                output = f"Unknown agent '{agent_name}'."
-                subtask["status"] = "failed"
-
-            subtask["output"] = output
-            completed_results.append(f"Subtask {step_id} ({agent_name}) output:\n{output}")
-            print(f"[Manager] Subtask {step_id} finished [{subtask['status']}].")
-
-        final_answer = subtasks[-1]["output"] if subtasks else "No subtasks were generated."
-
+    def _finish(self, user_request: str, answer: str, goal: str | None, subtasks: list[dict],
+                skill_used: str | None = None, status: str = "success") -> dict:
+        self.recent_turns.append((_short(user_request), _short(answer)))
         if self.memory:
-            self.memory.log_interaction(user_request, final_answer)
-
+            self.memory.log_interaction(user_request, answer)
         return {
-            "status": "success",
-            "goal": plan.get("goal"),
-            "skill_used": skill_name if skill_text else None,
+            "status": status,
+            "goal": goal,
+            "skill_used": skill_used,
             "subtasks": subtasks,
-            "final_answer": final_answer,
+            "final_answer": answer,
         }
 
+    def handle_request(self, user_request: str, emit: Emit = None) -> dict:
+        """Plan with memory + skills + conversation context, run subtasks, and reply."""
+        notify = emit or (lambda event: None)
+        with self._lock:  # One request at a time: agents share the brain and the laptop
+            confirmed = self._handle_pending(user_request, notify)
+            if confirmed:
+                return confirmed
 
-# Live multi-agent test: web research -> save briefing to workspace
+            print(f"\n[Manager] Planning: {user_request}")
+            notify({"type": "planning"})
+            memory_context = self.memory.load_context() if self.memory else ""
+            skills_catalog = self.skills.load_catalog() if self.skills else ""
+
+            plan_result = self.create_plan(user_request, memory_context, skills_catalog)
+            if plan_result["status"] != "success":
+                return {"status": "error", "final_answer": plan_result["message"], "subtasks": [], "goal": None}
+
+            plan = plan_result["plan"]
+            subtasks = plan["subtasks"]
+            skill_name = plan.get("skill")
+            skill_text = self.skills.get_skill(skill_name) if self.skills else None
+            notify({
+                "type": "plan",
+                "goal": plan.get("goal"),
+                "skill": skill_name if skill_text else None,
+                "subtasks": [{"id": s["id"], "agent": s.get("agent"), "instruction": s.get("instruction", "")} for s in subtasks],
+            })
+
+            convo = self.conversation_block()
+            completed_results: list[str] = []
+            confirmation: ConfirmationRequired | None = None
+
+            for subtask in subtasks:
+                agent_name = subtask.get("agent")
+                instruction = subtask.get("instruction", "")
+                subtask["status"] = "running"
+                notify({"type": "subtask", "id": subtask["id"], "agent": agent_name, "status": "running"})
+                print(f"[Manager] Subtask {subtask['id']} -> {agent_name}: {instruction}")
+
+                full_instruction = instruction
+                if skill_text:
+                    full_instruction = f"Follow this skill playbook closely:\n{skill_text}\n\nYour current task:\n{full_instruction}"
+                if completed_results:
+                    full_instruction = "Results from earlier subtasks:\n" + "\n".join(completed_results) + f"\n\n{full_instruction}"
+                if convo and agent_name in self.agents:
+                    full_instruction = f"{convo}\n\n{full_instruction}"
+
+                status = "completed"
+                if agent_name in self.agents:
+                    try:
+                        output = self.agents[agent_name].run(full_instruction, emit=notify)
+                    except ConfirmationRequired as request:
+                        confirmation = request
+                        output = "Waiting for user confirmation."
+                        status = "awaiting_confirmation"
+                elif agent_name == "direct":
+                    output, status = self._run_direct(full_instruction, memory_context)
+                elif agent_name == "memory":
+                    if self.memory:
+                        saved = self.memory.save_fact(instruction)
+                        output, status = saved["message"], ("completed" if saved["status"] == "success" else "failed")
+                    else:
+                        output, status = "Memory store is not connected.", "failed"
+                elif agent_name == "skill_creator":
+                    output, status = self._run_skill_creator(instruction)
+                elif agent_name == "unsupported":
+                    output = f"I can't do that yet, {user_title()}: {instruction}"
+                else:
+                    output, status = f"Unknown agent '{agent_name}'.", "failed"
+
+                subtask["status"] = status
+                subtask["output"] = output
+                completed_results.append(f"Subtask {subtask['id']} ({agent_name}) output:\n{output}")
+                notify({"type": "subtask", "id": subtask["id"], "agent": agent_name, "status": status})
+
+                if confirmation:
+                    break
+
+            if confirmation:
+                description = self.describe_action(confirmation.tool, confirmation.arguments)
+                self.pending = {
+                    "registry": confirmation.registry,
+                    "tool": confirmation.tool,
+                    "arguments": confirmation.arguments,
+                    "agent": confirmation.agent_name,
+                    "description": description,
+                    "created": time.time(),
+                }
+                for remaining in subtasks:
+                    if remaining["status"] == "pending":
+                        remaining["status"] = "skipped"
+                answer = (
+                    f"Before I proceed, {user_title()}, I need your confirmation to run: {description}. "
+                    "Say 'confirm' to go ahead or 'cancel' to stop."
+                )
+                notify({"type": "confirm", "message": answer})
+                return self._finish(user_request, answer, plan.get("goal"), subtasks, skill_name if skill_text else None,
+                                    status="needs_confirmation")
+
+            ran = [s for s in subtasks if s["status"] != "skipped"]
+            if len(ran) == 1:
+                final_answer = ran[0]["output"] or "Done."
+            else:
+                notify({"type": "synthesizing"})
+                final_answer = self.synthesize(user_request, ran)
+
+            return self._finish(user_request, final_answer, plan.get("goal"), subtasks,
+                                skill_name if skill_text else None)
+
+
 if __name__ == "__main__":
-    file_registry = ToolRegistry()
-    file_registry.register("list_files", list_files, "List files in workspace.")
-    file_registry.register("read_file", read_file, "Read a file in workspace.")
-    file_registry.register("write_file", write_file, "Create a file in workspace.")
+    from backend.main import build_appu
 
-    system_registry = ToolRegistry()
-    system_registry.register("list_approved_apps", list_approved_apps, "List approved Windows apps.")
-    system_registry.register("open_app", open_app, "Open an approved Windows app.")
-    system_registry.register("open_url", open_url, "Open a safe http/https URL.")
-    system_registry.register("get_system_status", get_system_status, "Get live CPU, RAM, disk, and battery.")
-    system_registry.register("list_approved_folders", list_approved_folders, "List approved searchable laptop folders.")
-    system_registry.register("search_laptop_files", search_laptop_files, "Search approved laptop folders by filename.")
-
-    web_registry = ToolRegistry()
-    web_registry.register("web_search", web_search, "Search the live web.")
-    web_registry.register("news_search", news_search, "Search recent news articles.")
-    web_registry.register("fetch_webpage", fetch_webpage, "Read text from a public webpage.")
-
-    shared_brain = ClaudeCLIProvider()
-    manager = ManagerAgent(
-        brain=shared_brain,
-        file_agent=FileAgent(brain=shared_brain, registry=file_registry),
-        system_agent=SystemAgent(brain=shared_brain, registry=system_registry),
-        web_agent=WebAgent(brain=shared_brain, registry=web_registry),
-        memory=MemoryStore(),
-        skills=SkillLoader(),
-    )
-
-    report = manager.handle_request(
-        "Research what Tailscale Serve does and save a short briefing as tailscale_brief.md in my workspace."
-    )
-    print(f"\n=== SKILL USED: {report.get('skill_used')} ===")
-    print(f"\n=== APPU'S FINAL ANSWER ===\n{report['final_answer']}")
+    report = build_appu().handle_request("What's the weather like and what's on my todo list?")
+    print(report["final_answer"])

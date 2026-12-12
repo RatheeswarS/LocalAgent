@@ -1,4 +1,4 @@
-﻿# Python virtual environment
+# Python virtual environment
 .venv/
 
 # Python cache files
@@ -10,6 +10,8 @@ __pycache__/
 
 # Local databases and personal workspace files
 database/*.db
+database/*.json
+database/*.tmp
 workspace/*
-memory/
+/memory/
 logs/

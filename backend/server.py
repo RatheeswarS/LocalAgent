@@ -1,27 +1,53 @@
+import json
 import os
+import queue
 import secrets
+import threading
+from contextlib import asynccontextmanager
 from pathlib import Path
+
+import psutil
 from dotenv import load_dotenv
 from fastapi import FastAPI, File, Header, HTTPException, Query, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel
-from backend.main import build_appu
-from backend.tools.search_tools import search_laptop_files
-from backend.tools.transfer_tools import (
+
+# Load secret settings from your local .env file (before anything reads them)
+load_dotenv()
+
+from backend.core.monitor import ProactiveMonitor  # noqa: E402
+from backend.core.notifications import NotificationHub  # noqa: E402
+from backend.core.persona import assistant_name, user_title, wake_word  # noqa: E402
+from backend.main import build_appu  # noqa: E402
+from backend.tools.productivity_tools import TodoStore  # noqa: E402
+from backend.tools.scheduler_tools import ReminderStore  # noqa: E402
+from backend.tools.search_tools import search_laptop_files  # noqa: E402
+from backend.tools.transfer_tools import (  # noqa: E402
     MAX_UPLOAD_BYTES,
     list_folder_files,
     prepare_upload_path,
     resolve_approved_file,
 )
 
-# Load secret settings from your local .env file
-load_dotenv()
 APPU_PIN = os.getenv("APPU_PIN", "").strip()
-
 FRONTEND_FILE = Path(__file__).resolve().parent.parent / "frontend" / "index.html"
 
-app = FastAPI(title="Appu Local Gateway")
-appu = build_appu()
+reminders = ReminderStore()
+todos = TodoStore()
+hub = NotificationHub()
+monitor = ProactiveMonitor(hub, reminders)
+appu = build_appu(reminders=reminders, todos=todos)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    monitor.start()
+    hub.push(f"{assistant_name()} online", f"All systems operational, {user_title()}.", speak=False)
+    yield
+    monitor.stop()
+
+
+app = FastAPI(title="Appu Local Gateway", lifespan=lifespan)
 
 
 class ChatRequest(BaseModel):
@@ -40,6 +66,20 @@ def verify_pin(x_appu_pin: str | None) -> None:
         raise HTTPException(status_code=401, detail="Invalid PIN. Access denied.")
 
 
+def public_report(report: dict) -> dict:
+    """Shape a Manager report for the browser (no internal outputs)."""
+    return {
+        "status": report.get("status"),
+        "goal": report.get("goal"),
+        "skill": report.get("skill_used"),
+        "reply": report.get("final_answer"),
+        "subtasks": [
+            {"id": step.get("id"), "agent": step.get("agent"), "status": step.get("status")}
+            for step in (report.get("subtasks") or [])
+        ],
+    }
+
+
 @app.get("/")
 def serve_chat_ui():
     """Open Appu's mobile-friendly chat webpage."""
@@ -49,7 +89,7 @@ def serve_chat_ui():
 @app.get("/health")
 def health_check():
     """Quick check to confirm Appu's server is awake."""
-    return {"status": "online", "assistant": "Appu"}
+    return {"status": "online", "assistant": assistant_name()}
 
 
 @app.post("/verify")
@@ -66,15 +106,81 @@ def chat_with_appu(
 ):
     """Receive a PIN-verified message, run Appu, and return the reply."""
     verify_pin(x_appu_pin)
-    report = appu.handle_request(request.message)
+    return public_report(appu.handle_request(request.message))
+
+
+@app.post("/chat/stream")
+def chat_stream(
+    request: ChatRequest,
+    x_appu_pin: str | None = Header(default=None),
+):
+    """Same as /chat, but streams live progress events (Server-Sent Events) while agents work."""
+    verify_pin(x_appu_pin)
+    events: queue.Queue = queue.Queue()
+
+    def worker() -> None:
+        try:
+            report = appu.handle_request(request.message, emit=events.put)
+            events.put({"type": "final", **public_report(report)})
+        except Exception as error:
+            events.put({"type": "error", "message": f"Internal error: {error}"})
+        finally:
+            events.put(None)
+
+    threading.Thread(target=worker, name="appu-chat", daemon=True).start()
+
+    def stream():
+        while True:
+            try:
+                item = events.get(timeout=15)
+            except queue.Empty:
+                yield ": keepalive\n\n"
+                continue
+            if item is None:
+                break
+            yield f"data: {json.dumps(item, ensure_ascii=False, default=str)}\n\n"
+
+    return StreamingResponse(
+        stream(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@app.get("/notifications")
+def get_notifications(
+    after: int = Query(default=0, ge=0),
+    x_appu_pin: str | None = Header(default=None),
+):
+    """Proactive alerts (reminders, battery, CPU) newer than `after`."""
+    verify_pin(x_appu_pin)
+    return {"status": "success", "latest_id": hub.latest_id(), "items": hub.since(after)}
+
+
+@app.get("/status")
+def get_status(x_appu_pin: str | None = Header(default=None)):
+    """Live data for the HUD: laptop vitals, upcoming reminders, open todos, persona settings."""
+    verify_pin(x_appu_pin)
+    battery = psutil.sensors_battery()
+    ram = psutil.virtual_memory()
+    try:
+        disk = psutil.disk_usage("C:\\")
+        disk_info = {"free_gb": round(disk.free / 1024**3, 1), "percent": disk.percent}
+    except OSError:
+        disk_info = None
     return {
-        "status": report.get("status"),
-        "goal": report.get("goal"),
-        "reply": report.get("final_answer"),
-        "subtasks": [
-            {"id": step["id"], "agent": step["agent"], "status": step["status"]}
-            for step in (report.get("subtasks") or [])
-        ],
+        "status": "success",
+        "assistant": assistant_name(),
+        "user_title": user_title(),
+        "wake_word": wake_word(),
+        "cpu_percent": psutil.cpu_percent(interval=None),
+        "ram_percent": ram.percent,
+        "disk": disk_info,
+        "battery": {"percent": round(battery.percent), "plugged": battery.power_plugged} if battery else None,
+        "reminders": reminders.list_reminders()["reminders"][:4],
+        "open_todos": todos.open_count(),
+        "awaiting_confirmation": appu.pending is not None,
+        "latest_notification_id": hub.latest_id(),
     }
 
 

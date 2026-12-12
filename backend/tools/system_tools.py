@@ -18,6 +18,45 @@ APPROVED_APPS = {
 }
 
 
+# Apps Appu may close (process names). Closing always needs user confirmation.
+CLOSABLE_APPS = {
+    "chrome": ["chrome.exe"],
+    "edge": ["msedge.exe"],
+    "notepad": ["notepad.exe"],
+    "calculator": ["calculatorapp.exe", "calc.exe"],
+    "paint": ["mspaint.exe"],
+    "spotify": ["spotify.exe"],
+    "discord": ["discord.exe"],
+    "whatsapp": ["whatsapp.exe", "whatsapp.root.exe"],
+    "telegram": ["telegram.exe"],
+    "steam": ["steam.exe"],
+}
+DISTRACTION_APPS = ["discord", "whatsapp", "telegram", "steam", "spotify"]
+
+
+def close_app(app_name: str) -> dict:
+    """Close every window of an approved app (e.g. 'spotify', 'discord', 'chrome')."""
+    key = (app_name or "").strip().lower().replace(" ", "")
+    if key not in CLOSABLE_APPS:
+        return {
+            "status": "error",
+            "message": f"Blocked: '{app_name}' is not in the closable apps list.",
+            "closable_apps": sorted(CLOSABLE_APPS),
+        }
+    targets = set(CLOSABLE_APPS[key])
+    closed = 0
+    for proc in psutil.process_iter(["name"]):
+        try:
+            if (proc.info["name"] or "").lower() in targets:
+                proc.terminate()
+                closed += 1
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+    if not closed:
+        return {"status": "success", "closed": 0, "message": f"'{key}' was not running."}
+    return {"status": "success", "closed": closed, "message": f"Closed {key} ({closed} process(es))."}
+
+
 def list_approved_apps() -> dict:
     """Return the list of Windows apps Appu is permitted to open."""
     unique_apps = sorted(set(APPROVED_APPS.keys()))
