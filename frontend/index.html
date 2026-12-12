@@ -32,7 +32,7 @@
       background: #064e3b;
       color: #6ee7b7;
     }
-    .lock-btn {
+    .header-btn {
       font-size: 0.75rem;
       padding: 5px 10px;
       border-radius: 8px;
@@ -40,6 +40,11 @@
       background: #1e293b;
       color: #cbd5e1;
       cursor: pointer;
+    }
+    .header-btn.active {
+      border-color: #38bdf8;
+      background: #0c4a6e;
+      color: #e0f2fe;
     }
 
     /* Top Mode Switcher (Chat / Files) */
@@ -95,6 +100,15 @@
     .user { align-self: flex-end; background: #2563eb; color: #ffffff; }
     .appu { align-self: flex-start; background: #1e293b; border: 1px solid #334155; }
     .meta { margin-top: 8px; font-size: 0.75rem; color: #94a3b8; }
+    #voice-status {
+      padding: 6px 14px;
+      font-size: 0.78rem;
+      color: #38bdf8;
+      background: #0f172a;
+      border-top: 1px solid #1e293b;
+      display: none;
+    }
+    #voice-status.visible { display: block; }
     form#chat-form {
       display: flex;
       gap: 8px;
@@ -111,6 +125,7 @@
       color: #f8fafc;
       font-size: 0.95rem;
       outline: none;
+      min-width: 0;
     }
     input:focus { border-color: #38bdf8; }
     .primary-btn {
@@ -125,6 +140,28 @@
       white-space: nowrap;
     }
     .primary-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+    .mic-btn {
+      padding: 11px 13px;
+      border: 1px solid #334155;
+      border-radius: 10px;
+      background: #1e293b;
+      color: #e2e8f0;
+      font-weight: 600;
+      font-size: 0.9rem;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .mic-btn.listening {
+      background: #dc2626;
+      border-color: #f87171;
+      color: #ffffff;
+      animation: pulse 1.2s infinite;
+    }
+    .mic-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+    @keyframes pulse {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.65; }
+    }
 
     /* Files View */
     .files-toolbar {
@@ -148,10 +185,7 @@
       flex: 1;
       min-width: 140px;
     }
-    .search-row {
-      display: flex;
-      gap: 8px;
-    }
+    .search-row { display: flex; gap: 8px; }
     .folder-pills {
       display: flex;
       gap: 8px;
@@ -274,7 +308,8 @@
     <h1>APPU</h1>
     <div class="header-right">
       <span class="badge">Local Online</span>
-      <button id="lock-btn" class="lock-btn" type="button">Lock</button>
+      <button id="voice-toggle" class="header-btn" type="button">Voice: Off</button>
+      <button id="lock-btn" class="header-btn" type="button">Lock</button>
     </div>
   </header>
 
@@ -286,10 +321,13 @@
   <!-- CHAT VIEW -->
   <section id="chat-view" class="view">
     <main id="chat">
-      <div class="msg appu">Appu is unlocked and online. Chat with me here, or switch to the Files tab to download or upload laptop files.</div>
+      <div class="msg appu">Appu is unlocked and online. Type or tap Mic to talk, or switch to Files for laptop transfers.</div>
     </main>
 
+    <div id="voice-status"></div>
+
     <form id="chat-form">
+      <button id="mic-btn" class="mic-btn" type="button" title="Speak to Appu">Mic</button>
       <input id="msg-input" type="text" placeholder="Ask Appu anything..." autocomplete="off" required />
       <button id="send-btn" class="primary-btn" type="submit">Send</button>
     </form>
@@ -328,6 +366,7 @@
     const pinInput = document.getElementById("pin-input");
     const pinError = document.getElementById("pin-error");
     const lockBtn = document.getElementById("lock-btn");
+    const voiceToggle = document.getElementById("voice-toggle");
 
     const tabChat = document.getElementById("tab-chat");
     const tabFiles = document.getElementById("tab-files");
@@ -338,6 +377,8 @@
     const chatForm = document.getElementById("chat-form");
     const msgInput = document.getElementById("msg-input");
     const sendBtn = document.getElementById("send-btn");
+    const micBtn = document.getElementById("mic-btn");
+    const voiceStatus = document.getElementById("voice-status");
 
     const uploadInput = document.getElementById("upload-input");
     const uploadBtn = document.getElementById("upload-btn");
@@ -349,12 +390,147 @@
 
     let activeFolder = "workspace";
     let filesLoadedOnce = false;
+    let voiceRepliesEnabled = false;
+    let isListening = false;
+    let recognition = null;
+    let pendingVoiceTranscript = "";
 
     function getPin() {
       return sessionStorage.getItem("appu_pin");
     }
 
+    function setVoiceStatus(text = "") {
+      if (!text) {
+        voiceStatus.textContent = "";
+        voiceStatus.classList.remove("visible");
+      } else {
+        voiceStatus.textContent = text;
+        voiceStatus.classList.add("visible");
+      }
+    }
+
+    function stopSpeaking() {
+      if ("speechSynthesis" in window) {
+        window.speechSynthesis.cancel();
+      }
+    }
+
+    function speakReply(text) {
+      if (!voiceRepliesEnabled || !("speechSynthesis" in window) || !text) return;
+      stopSpeaking();
+
+      // Strip markdown formatting and code fences so spoken replies sound clean
+      const cleanText = text
+        .replace(/```[\s\S]*?```/g, "code block omitted.")
+        .replace(/[*_`#>]/g, "")
+        .replace(/\s+/g, " ")
+        .trim();
+
+      if (!cleanText) return;
+      const utterance = new SpeechSynthesisUtterance(cleanText.slice(0, 600));
+      utterance.rate = 1.05;
+      window.speechSynthesis.speak(utterance);
+    }
+
+    voiceToggle.addEventListener("click", () => {
+      if (!("speechSynthesis" in window)) {
+        setVoiceStatus("Spoken replies are not supported in this browser.");
+        return;
+      }
+      voiceRepliesEnabled = !voiceRepliesEnabled;
+      voiceToggle.classList.toggle("active", voiceRepliesEnabled);
+      voiceToggle.textContent = voiceRepliesEnabled ? "Voice: On" : "Voice: Off";
+
+      if (voiceRepliesEnabled) {
+        // Speaking a short cue on click unlocks audio playback on mobile browsers
+        speakReply("Voice replies enabled.");
+      } else {
+        stopSpeaking();
+      }
+    });
+
+    /* Push-to-Talk Speech Recognition */
+    const SpeechRecognitionAPI = window.SpeechRecognition || window.webkitSpeechRecognition;
+
+    function setupSpeechRecognition() {
+      if (!SpeechRecognitionAPI) {
+        micBtn.disabled = true;
+        micBtn.title = "Voice input not supported in this browser";
+        return;
+      }
+
+      recognition = new SpeechRecognitionAPI();
+      recognition.continuous = false;
+      recognition.interimResults = true;
+      recognition.lang = navigator.language || "en-US";
+
+      recognition.onstart = () => {
+        isListening = true;
+        pendingVoiceTranscript = "";
+        micBtn.classList.add("listening");
+        micBtn.textContent = "Stop";
+        setVoiceStatus("Listening... speak your command to Appu.");
+      };
+
+      recognition.onresult = (event) => {
+        let transcript = "";
+        for (let i = 0; i < event.results.length; i++) {
+          transcript += event.results[i][0].transcript;
+        }
+        pendingVoiceTranscript = transcript.trim();
+        msgInput.value = pendingVoiceTranscript;
+      };
+
+      recognition.onerror = (event) => {
+        if (event.error === "not-allowed" || event.error === "service-not-allowed") {
+          setVoiceStatus("Mic blocked. Allow mic permission, or use HTTPS (Phase 9) on phone.");
+        } else if (event.error === "no-speech") {
+          setVoiceStatus("Didn't hear anything. Tap Mic and try again.");
+        } else {
+          setVoiceStatus(`Voice error: ${event.error}`);
+        }
+      };
+
+      recognition.onend = () => {
+        isListening = false;
+        micBtn.classList.remove("listening");
+        micBtn.textContent = "Mic";
+
+        const spokenText = pendingVoiceTranscript.trim();
+        pendingVoiceTranscript = "";
+        if (spokenText) {
+          setVoiceStatus("");
+          sendChatMessage(spokenText);
+        }
+      };
+    }
+
+    micBtn.addEventListener("click", () => {
+      if (!SpeechRecognitionAPI) {
+        setVoiceStatus("Voice input is not supported in this browser (try Chrome or Edge).");
+        return;
+      }
+      if (!window.isSecureContext) {
+        setVoiceStatus("Browser requires HTTPS for phone mic (coming in Phase 9). Works now on laptop at http://127.0.0.1:8000.");
+        return;
+      }
+      stopSpeaking();
+      if (isListening) {
+        recognition.stop();
+      } else {
+        try {
+          recognition.start();
+        } catch {
+          setVoiceStatus("Could not start microphone. Try tapping Mic again.");
+        }
+      }
+    });
+
+    setupSpeechRecognition();
+
     function showLock(message = "") {
+      stopSpeaking();
+      if (isListening && recognition) recognition.stop();
       sessionStorage.removeItem("appu_pin");
       pinInput.value = "";
       pinError.textContent = message;
@@ -444,15 +620,16 @@
       return bubble;
     }
 
-    chatForm.addEventListener("submit", async (event) => {
-      event.preventDefault();
-      const message = msgInput.value.trim();
+    async function sendChatMessage(rawMessage) {
+      const message = rawMessage.trim();
       const pin = getPin();
       if (!message || !pin) return showLock("Please unlock Appu first.");
 
+      stopSpeaking();
       addMessage(message, "user");
       msgInput.value = "";
       sendBtn.disabled = true;
+      micBtn.disabled = true;
       const thinkingBubble = addMessage("Appu is thinking...", "appu");
 
       try {
@@ -469,14 +646,22 @@
         if (response.status === 401) return showLock("Session locked. Please re-enter your PIN.");
 
         const data = await response.json();
-        addMessage(data.reply || "No response received.", "appu", data.subtasks || []);
+        const replyText = data.reply || "No response received.";
+        addMessage(replyText, "appu", data.subtasks || []);
+        speakReply(replyText);
       } catch {
         thinkingBubble.remove();
         addMessage("Could not reach Appu's server. Is uvicorn running?", "appu");
       } finally {
         sendBtn.disabled = false;
+        if (SpeechRecognitionAPI) micBtn.disabled = false;
         msgInput.focus();
       }
+    }
+
+    chatForm.addEventListener("submit", (event) => {
+      event.preventDefault();
+      sendChatMessage(msgInput.value);
     });
 
     /* File Transfer Functions */
