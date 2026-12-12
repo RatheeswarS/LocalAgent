@@ -12,3 +12,4 @@ __pycache__/
 database/*.db
 workspace/*
 memory/
+logs/
