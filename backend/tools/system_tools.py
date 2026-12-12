@@ -89,6 +89,20 @@ def open_app(app_name: str) -> dict:
         }
 
 
+def _raise_browser_soon() -> None:
+    """Pull the browser window in front once the tab is open (without delaying the reply)."""
+    import threading
+
+    def work():
+        try:
+            from backend.tools.screen_tools import bring_browser_to_front
+            bring_browser_to_front()
+        except Exception as error:
+            print(f"[system] could not raise browser: {error}")
+
+    threading.Thread(target=work, daemon=True).start()
+
+
 def open_url(url: str) -> dict:
     """Open a safe http/https webpage in your laptop's default browser."""
     clean_url = url.strip()
@@ -101,6 +115,7 @@ def open_url(url: str) -> dict:
     opened = webbrowser.open(clean_url)
     if not opened:
         return {"status": "error", "message": f"Failed to open URL: {clean_url}"}
+    _raise_browser_soon()
     return {"status": "success", "message": f"Opened {clean_url} in your browser."}
 
 

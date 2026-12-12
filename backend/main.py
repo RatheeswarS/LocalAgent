@@ -2,6 +2,7 @@ import truststore
 from dotenv import load_dotenv
 
 from backend.agents.file_agent import FileAgent
+from backend.agents.fast_router import FastRouter, youtube_top_result
 from backend.agents.manager_agent import ManagerAgent
 from backend.agents.specialist_agents import (
     BrowserAgent,
@@ -40,6 +41,16 @@ truststore.inject_into_ssl()  # Trust Windows certificates (antivirus/corporate 
 load_dotenv()
 
 
+def play_on_youtube(query: str) -> dict:
+    """Find the top YouTube video for `query` and play it in the user's default browser."""
+    found = youtube_top_result(query)
+    if not found:
+        return {"status": "error", "message": f"No YouTube video found for '{query}'."}
+    url, title = found
+    opened = open_url(url)
+    return {**opened, "title": title, "url": url}
+
+
 def build_registries(reminders: ReminderStore | None = None, todos: TodoStore | None = None,
                      upgrader: SelfUpgrader | None = None, browser: BrowserController | None = None) -> dict[str, ToolRegistry]:
     """Each agent gets its own isolated registry, so it can only touch its own tools."""
@@ -59,6 +70,7 @@ def build_registries(reminders: ReminderStore | None = None, todos: TodoStore | 
     system.register("open_app", open_app, "Open an approved Windows app by friendly name.")
     system.register("close_app", close_app, "Close an approved app (chrome, edge, spotify, discord, whatsapp, telegram, steam, notepad, calculator, paint).", risky=True)
     system.register("open_url", open_url, "Open an http/https URL in the laptop browser.")
+    system.register("play_on_youtube", play_on_youtube, "Play the top YouTube video for a search in the user's own Chrome (fast).")
     system.register("get_system_status", get_system_status, "Live CPU, RAM, C: disk space, and battery.")
     system.register("list_approved_folders", list_approved_folders, "List laptop folders Appu may search.")
     system.register("search_laptop_files", search_laptop_files, "Search approved folders ('all', 'workspace', 'desktop', 'documents', 'downloads') by filename or extension.")
@@ -143,17 +155,19 @@ def build_registries(reminders: ReminderStore | None = None, todos: TodoStore | 
 
 
 def build_appu(reminders: ReminderStore | None = None, todos: TodoStore | None = None, brain=None,
-               notify=None) -> ManagerAgent:
+               notify=None, show_screen=None) -> ManagerAgent:
     """Assemble Appu: shared brain, isolated per-agent registries, memory, and skills.
 
     `notify(title, message)` receives background events such as "upgrade ready".
     """
+    reminders = reminders or ReminderStore()
     registries = build_registries(reminders, todos, upgrader=SelfUpgrader(notify=notify))
     brain = brain or ClaudeCLIProvider()
     agent_classes = [FileAgent, SystemAgent, WebAgent, BrowserAgent, EmailAgent, SchedulerAgent, MediaAgent,
                      ProductivityAgent, DeveloperAgent, OperatorAgent]
     agents = {cls.name: cls(brain=brain, registry=registries[cls.name]) for cls in agent_classes}
-    return ManagerAgent(brain=brain, agents=agents, memory=MemoryStore(), skills=SkillLoader())
+    return ManagerAgent(brain=brain, agents=agents, memory=MemoryStore(), skills=SkillLoader(),
+                        fast_router=FastRouter(reminders=reminders, show_screen=show_screen))
 
 
 def main():

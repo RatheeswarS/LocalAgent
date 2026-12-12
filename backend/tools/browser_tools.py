@@ -79,6 +79,15 @@ class BrowserController:
         self._jobs.put((func, future))
         return future.result(timeout=timeout)
 
+    def _show(self, page) -> None:
+        """Bring Appu's Chrome window in front of everything else on the screen."""
+        page.bring_to_front()
+        try:
+            from backend.tools.screen_tools import bring_browser_to_front
+            bring_browser_to_front(wait_seconds=2)
+        except Exception:
+            pass
+
     def _page_ready(self):
         """Launch (or reuse) Chrome with Appu's own profile and return the active page."""
         if self._context is not None:
@@ -108,7 +117,7 @@ class BrowserController:
         def job():
             page = self._page_ready()
             page.goto(_safe_url(url), wait_until="domcontentloaded", timeout=30000)
-            page.bring_to_front()
+            self._show(page)
             return {"status": "success", "title": page.title(), "url": page.url}
         return self._call(job)
 
@@ -118,7 +127,7 @@ class BrowserController:
             page = self._page_ready()
             page.goto(f"https://www.youtube.com/results?search_query={quote_plus(query)}", wait_until="domcontentloaded")
             page.wait_for_selector('a[href*="/watch?v="]', timeout=15000)
-            page.bring_to_front()
+            self._show(page)
             return {"status": "success", "query": query, "videos": page.evaluate(_VIDEO_LINKS_JS)[:8]}
         return self._call(job)
 
@@ -136,7 +145,7 @@ class BrowserController:
                 if not videos:
                     return {"status": "error", "message": f"No videos found for '{target}'."}
                 page.goto(videos[0]["url"], wait_until="domcontentloaded")
-            page.bring_to_front()
+            self._show(page)
             page.wait_for_timeout(2500)
             page.evaluate("() => { const v = document.querySelector('video'); if (v && v.paused) v.play().catch(() => {}); }")
             return {"status": "success", "now_playing": page.title().removesuffix(" - YouTube"), "url": page.url}

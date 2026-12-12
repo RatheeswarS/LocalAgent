@@ -53,7 +53,7 @@ class NotificationHub:
         """Call `callback(item)` for every new notification (e.g. to speak it aloud)."""
         self._subscribers.append(callback)
 
-    def push(self, title: str, message: str, level: str = "info", speak: bool = True) -> dict:
+    def push(self, title: str, message: str, level: str = "info", speak: bool = True, action: str | None = None) -> dict:
         """Record an alert, show a desktop toast, and make it available to the UI."""
         with self._lock:
             item = {
@@ -62,6 +62,7 @@ class NotificationHub:
                 "message": message,
                 "level": level,  # info | warning | reminder
                 "speak": speak,
+                "action": action,  # e.g. "open_screen" tells the phone UI to switch views
                 "time": datetime.now().strftime("%H:%M"),
             }
             self._items.append(item)

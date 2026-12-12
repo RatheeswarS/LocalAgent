@@ -41,13 +41,15 @@ def _short(text: str, limit: int = MAX_TURN_CHARS) -> str:
 class ManagerAgent:
     """Central orchestrator: plans, routes to agents, gates risky actions, and remembers context."""
 
-    def __init__(self, brain, agents: dict[str, BaseAgent], memory=None, skills=None, context_turns: int = 6):
+    def __init__(self, brain, agents: dict[str, BaseAgent], memory=None, skills=None, context_turns: int = 6,
+                 fast_router=None):
         self.brain = brain
         self.agents = agents
         self.memory = memory
         self.skills = skills
         self.recent_turns: deque[tuple[str, str]] = deque(maxlen=context_turns)
         self.pending: dict | None = None
+        self.fast_router = fast_router
         self._lock = threading.Lock()
 
     # ---------- prompts ----------
@@ -74,6 +76,7 @@ RULES:
 {{
   "goal": "Short summary of the user's request",
   "skill": "exact_skill_name_or_null",
+  "reply": "complete answer text, or null",
   "subtasks": [{{"id": 1, "agent": "{names}", "instruction": "Clear, self-contained instruction"}}]
 }}
 3. Keep simple requests to 1 subtask. Split multi-part requests into ordered subtasks; later subtasks automatically receive earlier results.
@@ -82,6 +85,10 @@ RULES:
 6. For "skill_creator" subtasks, the instruction describes the routine to learn in detail.
 7. If an Available Skill matches, set "skill" to its exact name; otherwise null. When a skill is used, follow its steps as subtasks.
 8. Never pretend a capability exists. Use "unsupported" when no agent can do it.
+9. SPEED: if the request needs NO tools (chit-chat, general knowledge, explanations, advice, writing), use one "direct"
+   subtask AND put the complete final answer in "reply", written as {assistant_name()} speaking: a calm, witty
+   British butler, concise, occasionally addressing the user as "{user_title()}". Otherwise "reply" must be null.
+10. Never claim an action happened in "reply". Actions always need an agent subtask.
 """
 
     def conversation_block(self) -> str:
@@ -220,6 +227,14 @@ RULES:
             if confirmed:
                 return confirmed
 
+            if self.fast_router:  # Instant local commands: no AI round-trip
+                instant = self.fast_router.try_handle(user_request)
+                if instant:
+                    notify({"type": "subtask", "id": 1, "agent": "instant", "status": "completed"})
+                    return self._finish(user_request, instant, "Instant command", [
+                        {"id": 1, "agent": "instant", "status": "completed", "output": instant}
+                    ])
+
             print(f"\n[Manager] Planning: {user_request}")
             notify({"type": "planning"})
             memory_context = self.memory.load_context() if self.memory else ""
@@ -267,6 +282,8 @@ RULES:
                         confirmation = request
                         output = "Waiting for user confirmation."
                         status = "awaiting_confirmation"
+                elif agent_name == "direct" and plan.get("reply") and len(subtasks) == 1:
+                    output = str(plan["reply"]).strip()  # Planner already answered: skip a second AI call
                 elif agent_name == "direct":
                     output, status = self._run_direct(full_instruction, memory_context)
                 elif agent_name == "memory":

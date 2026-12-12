@@ -26,10 +26,69 @@ def log(message: str) -> None:
     print(f"[Voice] {message}", flush=True)
 
 
+CLIP_DIR = Path(__file__).resolve().parent.parent.parent / "logs" / "voice_clips"
+
+
+def normalize(audio: np.ndarray, target_peak: float = 0.9, max_gain: float = 40.0) -> np.ndarray:
+    """Bring quiet laptop-mic speech up to a healthy level before transcription."""
+    audio = audio - float(np.mean(audio))
+    peak = float(np.max(np.abs(audio))) or 1e-6
+    return (audio * min(target_peak / peak, max_gain)).astype(np.float32)
+
+
+def save_clip(audio: np.ndarray, label: str, keep: int = 20) -> None:
+    """Keep the last few utterances locally (logs/ is git-ignored) for debugging recognition."""
+    import wave
+    try:
+        CLIP_DIR.mkdir(parents=True, exist_ok=True)
+        safe = re.sub(r"[^a-z0-9]+", "_", label.lower())[:40].strip("_") or "clip"
+        path = CLIP_DIR / f"{time.strftime('%H%M%S')}_{safe}.wav"
+        with wave.open(str(path), "wb") as wav:
+            wav.setnchannels(1)
+            wav.setsampwidth(2)
+            wav.setframerate(SAMPLE_RATE)
+            wav.writeframes((np.clip(audio, -1, 1) * 32767).astype(np.int16).tobytes())
+        for old in sorted(CLIP_DIR.glob("*.wav"))[:-keep]:
+            old.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def open_microphone(sd, callback):
+    """Prefer the WASAPI version of the chosen mic (Windows noise suppression/beamforming applied).
+
+    APPU_MIC in .env can pick a device by part of its name, e.g. APPU_MIC=Enco or APPU_MIC=Array.
+    """
+    wanted = os.getenv("APPU_MIC", "").strip().lower()
+    default_name = sd.query_devices(kind="input")["name"].lower()
+    wasapi = next((i for i, api in enumerate(sd.query_hostapis()) if "WASAPI" in api["name"]), None)
+    candidates = []
+    for index, device in enumerate(sd.query_devices()):
+        if device["max_input_channels"] <= 0:
+            continue
+        name = device["name"].lower()
+        match = wanted in name if wanted else (name[:24] in default_name or default_name[:24] in name)
+        if match:
+            candidates.append((device["hostapi"] != wasapi, index, device))
+    candidates.sort(key=lambda c: c[0])  # WASAPI first
+    for _, index, device in candidates + [(True, None, sd.query_devices(kind="input"))]:
+        channels = min(2, device["max_input_channels"])
+        extra = sd.WasapiSettings(auto_convert=True) if index is not None and device["hostapi"] == wasapi else None
+        try:
+            stream = sd.InputStream(samplerate=SAMPLE_RATE, channels=channels, dtype="float32", blocksize=FRAME,
+                                    device=index, callback=callback, extra_settings=extra)
+            stream.start()
+            log(f"microphone: {device['name']} ({sd.query_hostapis(device['hostapi'])['name']}, {channels} ch)")
+            return stream
+        except Exception as error:
+            log(f"could not open {device['name']}: {error}")
+    raise RuntimeError("No usable microphone found.")
+
+
 def transcribe(model, audio: np.ndarray) -> str:
     """Transcribe one utterance; drop low-confidence segments (noise, coughs, TV mumble)."""
     segments, _info = model.transcribe(
-        audio, language="en", beam_size=1, initial_prompt=f"Hey {assistant_name()}.",
+        normalize(audio), language="en", beam_size=5, initial_prompt=f"Hey {assistant_name()}.",
         condition_on_previous_text=False, without_timestamps=True,
     )
     kept = [s.text for s in segments if not (s.no_speech_prob > 0.6 and s.avg_logprob < -1.0)]
@@ -67,7 +126,7 @@ def match_wake(transcript: str, name: str | None = None) -> tuple[bool, str]:
 class UtteranceSegmenter:
     """Adaptive energy VAD: feed 30 ms frames, get back complete utterances as float32 arrays."""
 
-    def __init__(self, min_level: float = 0.008, ratio: float = 3.0, start_frames: int = 4,
+    def __init__(self, min_level: float = 0.0025, ratio: float = 3.5, start_frames: int = 4,
                  end_frames: int = 36, preroll: int = 10, max_seconds: float = 15, min_seconds: float = 0.35):
         self.min_level, self.ratio = min_level, ratio
         self.start_frames, self.end_frames, self.preroll = start_frames, end_frames, preroll
@@ -170,15 +229,54 @@ class Speaker:
 # ---------------------------------------------------------------- desktop orb
 
 class Orb:
-    """Small always-on-top glowing orb showing Appu's state. Click: talk. Right-click: mute/unmute mic."""
+    """Always-on-top arc-reactor orb showing Appu's state.
+
+    Drag anywhere on the disc to move it (position is remembered). Click: talk.
+    Right-click: menu (talk, mute, reset position, hide).
+    """
 
     COLORS = {"idle": "#1fb5d6", "listening": "#ff5c6c", "thinking": "#3ee0ff", "speaking": "#7ff7ff",
               "muted": "#4a5868", "loading": "#ffb547"}
+    SIZE = 84
+    POSITION_FILE = Path(__file__).resolve().parent.parent.parent / "database" / "orb.json"
 
     def __init__(self, on_click: Callable[[], None], on_toggle_mute: Callable[[], None]):
         self.state = "loading"
         self.on_click, self.on_toggle_mute = on_click, on_toggle_mute
+        self.visible = True
+        self._reset_requested = False
         threading.Thread(target=self._run, name="appu-orb", daemon=True).start()
+
+    # ----- called from other threads (applied by the Tk loop) -----
+    def set_visible(self, visible: bool) -> None:
+        self.visible = visible
+
+    def reset_position(self) -> None:
+        self._reset_requested = True
+
+    # ----- position persistence -----
+    def _default_position(self, root) -> tuple[int, int]:
+        return root.winfo_screenwidth() - self.SIZE - 24, root.winfo_screenheight() - self.SIZE - 72
+
+    def _load_position(self, root) -> tuple[int, int]:
+        import json
+        try:
+            data = json.loads(self.POSITION_FILE.read_text(encoding="utf-8"))
+            x, y = int(data["x"]), int(data["y"])
+            # Keep it on screen even if the display layout changed
+            x = max(0, min(x, root.winfo_screenwidth() - self.SIZE))
+            y = max(0, min(y, root.winfo_screenheight() - self.SIZE))
+            return x, y
+        except Exception:
+            return self._default_position(root)
+
+    def _save_position(self, x: int, y: int) -> None:
+        import json
+        try:
+            self.POSITION_FILE.parent.mkdir(parents=True, exist_ok=True)
+            self.POSITION_FILE.write_text(json.dumps({"x": x, "y": y}), encoding="utf-8")
+        except OSError:
+            pass
 
     def _run(self):
         try:
@@ -186,38 +284,66 @@ class Orb:
         except ImportError:
             return
         root = tk.Tk()
+        root.title("Appu")
         root.overrideredirect(True)
         root.attributes("-topmost", True)
         key = "#010203"
         root.configure(bg=key)
         root.attributes("-transparentcolor", key)
-        size = 74
-        x = root.winfo_screenwidth() - size - 24
-        y = root.winfo_screenheight() - size - 72
+        size = self.SIZE
+        x, y = self._load_position(root)
         root.geometry(f"{size}x{size}+{x}+{y}")
-        canvas = tk.Canvas(root, width=size, height=size, bg=key, highlightthickness=0)
+        canvas = tk.Canvas(root, width=size, height=size, bg=key, highlightthickness=0, cursor="fleur")
         canvas.pack()
         drag = {"x": 0, "y": 0, "moved": False}
 
         def press(event):
-            drag.update(x=event.x, y=event.y, moved=False)
+            drag.update(x=event.x_root - root.winfo_x(), y=event.y_root - root.winfo_y(), moved=False)
 
         def move(event):
-            drag["moved"] = True
-            root.geometry(f"+{root.winfo_x() + event.x - drag['x']}+{root.winfo_y() + event.y - drag['y']}")
+            nx, ny = event.x_root - drag["x"], event.y_root - drag["y"]
+            if abs(nx - root.winfo_x()) + abs(ny - root.winfo_y()) > 2:
+                drag["moved"] = True
+            root.geometry(f"+{nx}+{ny}")
 
         def release(_event):
-            if not drag["moved"]:
+            if drag["moved"]:
+                self._save_position(root.winfo_x(), root.winfo_y())
+            else:
                 self.on_click()
+
+        menu = tk.Menu(root, tearoff=0, bg="#0a1424", fg="#d7e9f7", activebackground="#1a7a99", activeforeground="#ffffff")
+        menu.add_command(label="Talk now", command=self.on_click)
+        menu.add_command(label="Mute / unmute mic", command=self.on_toggle_mute)
+        menu.add_separator()
+        menu.add_command(label="Reset position", command=self.reset_position)
+        menu.add_command(label="Hide orb (say 'Appu, show the orb')", command=lambda: self.set_visible(False))
+
+        def popup(event):
+            try:
+                menu.tk_popup(event.x_root, event.y_root)
+            finally:
+                menu.grab_release()
 
         canvas.bind("<ButtonPress-1>", press)
         canvas.bind("<B1-Motion>", move)
         canvas.bind("<ButtonRelease-1>", release)
-        canvas.bind("<Button-3>", lambda _e: self.on_toggle_mute())
+        canvas.bind("<Button-3>", popup)
 
-        tick = {"t": 0.0}
+        tick = {"t": 0.0, "shown": True}
 
         def draw():
+            if self._reset_requested:
+                self._reset_requested = False
+                dx, dy = self._default_position(root)
+                root.geometry(f"+{dx}+{dy}")
+                self._save_position(dx, dy)
+            if self.visible != tick["shown"]:
+                tick["shown"] = self.visible
+                root.deiconify() if self.visible else root.withdraw()
+                if self.visible:
+                    root.attributes("-topmost", True)
+
             tick["t"] += 0.12
             state = self.state
             color = self.COLORS.get(state, "#1fb5d6")
@@ -225,10 +351,12 @@ class Orb:
             pulse = (np.sin(tick["t"] * speed) + 1) / 2
             canvas.delete("all")
             c = size / 2
-            ring = 30 + pulse * 3
+            # Solid dark backdrop: makes the whole disc grabbable (transparent pixels are click-through)
+            canvas.create_oval(c - 40, c - 40, c + 40, c + 40, fill="#071120", outline="#16304d", width=1)
+            ring = 34 + pulse * 3
             canvas.create_oval(c - ring, c - ring, c + ring, c + ring, outline=color, width=2)
-            canvas.create_oval(c - 24, c - 24, c + 24, c + 24, outline=color, width=1, dash=(3, 4))
-            core = 11 + pulse * (6 if state in {"speaking", "listening"} else 3)
+            canvas.create_oval(c - 27, c - 27, c + 27, c + 27, outline=color, width=1, dash=(3, 4))
+            core = 12 + pulse * (7 if state in {"speaking", "listening"} else 3)
             canvas.create_oval(c - core, c - core, c + core, c + core, fill=color, outline="")
             canvas.create_oval(c - 5, c - 5, c + 5, c + 5, fill="#e8fdff", outline="")
             root.after(50, draw)
@@ -255,6 +383,7 @@ class VoiceDaemon:
         self._speaking = threading.Event()
         self._busy = threading.Event()
         self._speech_queue: queue.Queue = queue.Queue()
+        self._commands: queue.Queue = queue.Queue()
         self._audio: queue.Queue = queue.Queue(maxsize=400)
         self._stop = threading.Event()
         self.orb: Orb | None = None
@@ -266,6 +395,7 @@ class VoiceDaemon:
             self.orb = Orb(on_click=self.listen_now, on_toggle_mute=self.toggle_mute)
         threading.Thread(target=self._speech_worker, name="appu-tts", daemon=True).start()
         threading.Thread(target=self._main, name="appu-voice", daemon=True).start()
+        threading.Thread(target=self._command_worker, name="appu-voice-commands", daemon=True).start()
 
     def stop(self):
         self._stop.set()
@@ -285,6 +415,12 @@ class VoiceDaemon:
     def toggle_mute(self):
         self.muted = not self.muted
         self._set_state("muted" if self.muted else "idle")
+
+    def set_orb_visible(self, visible: bool) -> bool:
+        if not self.orb:
+            return False
+        self.orb.set_visible(visible)
+        return True
 
     def status(self) -> dict:
         return {"state": self.state, "muted": self.muted, "error": self.error, "model": self.model_size}
@@ -344,13 +480,12 @@ class VoiceDaemon:
         def on_audio(indata, _frames, _time, _status):
             if not self._speaking.is_set() and not self.muted:
                 try:
-                    self._audio.put_nowait(indata[:, 0].copy())
+                    self._audio.put_nowait(indata.mean(axis=1).astype(np.float32))
                 except queue.Full:
                     pass
 
         try:
-            stream = sd.InputStream(samplerate=SAMPLE_RATE, channels=1, dtype="float32", blocksize=FRAME, callback=on_audio)
-            stream.start()
+            stream = open_microphone(sd, on_audio)
         except Exception as error:
             self.error = f"Microphone unavailable: {error}"
             log(self.error)
@@ -370,12 +505,15 @@ class VoiceDaemon:
                     self._set_state("idle")
                 continue
             utterance = segmenter.feed(frame)
-            if utterance is None or self._busy.is_set():
+            if utterance is None:
                 continue
 
             in_follow_up = time.time() < self.follow_up_until
             text = transcribe(model, utterance)
+            level = float(np.sqrt(np.mean(utterance ** 2)))
+            save_clip(utterance, text or "silence")
             if not text:
+                log(f"no speech recognised (level {level:.4f})")
                 continue
 
             if in_follow_up:
@@ -384,7 +522,7 @@ class VoiceDaemon:
             else:
                 woke, command = match_wake(text, assistant_name())
                 if not woke:
-                    log(f"ignored (no wake word): {text}")
+                    log(f"ignored (no wake word, level {level:.4f}): {text}")
                     continue
 
             if woke and len(command) < 3:
@@ -399,10 +537,17 @@ class VoiceDaemon:
                 better = transcribe(self._command_model, utterance)
                 if better:
                     woke2, command2 = match_wake(better, assistant_name())
-                    command = command2 if woke2 and len(command2) >= 3 else (better if not woke2 else command)
-            log(f"command: {command}")
+                    if woke2 and len(command2) >= 3:
+                        command = command2
+                    elif in_follow_up and not woke:
+                        command = better
+                    # Otherwise keep the first pass: the second may have swallowed "Appu" ("who opened ...")
             self.follow_up_until = 0
-            threading.Thread(target=self._run_command, args=(command,), daemon=True).start()
+            queued = self._busy.is_set() or not self._commands.empty()
+            log(f"command{' (queued, still working on the previous one)' if queued else ''}: {command}")
+            threading.Thread(target=chime, daemon=True).start()  # "Got it"
+            self._commands.put(command)
+            self._set_state("thinking")
         stream.stop()
 
     def _load_command_model(self, whisper_cls):
@@ -413,17 +558,22 @@ class VoiceDaemon:
         except Exception as error:
             log(f"command model unavailable, using '{self.model_size}': {error}")
 
-    def _run_command(self, command: str):
-        self._busy.set()
-        self._set_state("thinking")
-        try:
-            report = self.handle_command(command)
-            reply = report.get("final_answer") or "Done."
-        except Exception as error:
-            reply = f"I'm afraid something went wrong: {error}"
-            report = {}
-        finally:
-            self._busy.clear()
-        # After speaking, keep listening briefly without the wake word so you can reply or confirm
-        self._follow_up_after_speech = 12 if report.get("status") == "needs_confirmation" else 6
-        self.say(reply)
+    def _command_worker(self):
+        """Run voice commands one at a time, in the order they were spoken."""
+        while not self._stop.is_set():
+            command = self._commands.get()
+            self._busy.set()
+            self._set_state("thinking")
+            try:
+                report = self.handle_command(command)
+                reply = report.get("final_answer") or "Done."
+            except Exception as error:
+                report, reply = {}, f"I'm afraid something went wrong: {error}"
+            finally:
+                if self._commands.empty():
+                    self._busy.clear()
+            log(f"reply: {reply[:200]}")
+            # After speaking, keep listening briefly without the wake word so you can reply or confirm
+            if self._commands.empty():
+                self._follow_up_after_speech = 12 if report.get("status") == "needs_confirmation" else 6
+            self.say(reply)

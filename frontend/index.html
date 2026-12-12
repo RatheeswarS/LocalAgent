@@ -314,6 +314,24 @@
     .picker-actions { display: flex; gap: 8px; flex-wrap: wrap; }
     .empty-state { text-align: center; color: var(--muted); font-size: 0.88rem; padding: 28px 12px; }
 
+    /* ---------- Screen view ---------- */
+    #screen-view { background: #000; }
+    .screen-bar { display: flex; gap: 8px; align-items: center; padding: 8px 12px; background: var(--panel); border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+    #screen-info { font-size: 0.75rem; color: var(--muted); flex: 1; min-width: 120px; }
+    #screen-wrap { flex: 1; overflow: auto; display: flex; align-items: flex-start; justify-content: center; touch-action: pan-x pan-y pinch-zoom; }
+    #screen-img { max-width: 100%; height: auto; display: block; }
+    #screen-wrap.actual #screen-img { max-width: none; }
+    #screen-wrap.control #screen-img { cursor: crosshair; touch-action: none; }
+    #control-panel { display: none; flex-direction: column; gap: 6px; padding: 8px 12px; background: var(--panel); border-top: 1px solid var(--line); }
+    #control-panel.open { display: flex; }
+    .key-row { display: flex; gap: 6px; overflow-x: auto; padding-bottom: 2px; }
+    .key-row .chip { flex-shrink: 0; font-family: Consolas, monospace; }
+    .type-row { display: flex; gap: 6px; }
+    #screen-live.on, #screen-control.on { border-color: var(--red); color: var(--red); }
+    .tap-ring { position: fixed; width: 34px; height: 34px; margin: -17px 0 0 -17px; border: 2px solid var(--cyan); border-radius: 50%; pointer-events: none; animation: tap 0.4s ease-out forwards; z-index: 40; }
+    @keyframes tap { from { transform: scale(0.4); opacity: 1; } to { transform: scale(1.4); opacity: 0; } }
+    .live-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--red); margin-right: 6px; animation: blink 1s infinite; }
+
     /* ---------- Lock screen ---------- */
     #lock-screen { position: fixed; inset: 0; background: var(--bg); display: flex; align-items: center; justify-content: center; padding: 20px; z-index: 30; }
     #lock-screen.hidden { display: none; }
@@ -361,6 +379,7 @@
     <button id="tab-chat" class="mode-tab active" type="button">Chat</button>
     <button id="tab-hud" class="mode-tab tab-hud" type="button">Systems</button>
     <button id="tab-files" class="mode-tab" type="button">Files</button>
+    <button id="tab-screen" class="mode-tab" type="button">Screen</button>
   </nav>
 
   <div class="layout">
@@ -458,6 +477,48 @@
         </div>
       </div>
       <div id="file-list"><div class="empty-state">Select a folder or search to view laptop files.</div></div>
+    </section>
+    <!-- SCREEN VIEW -->
+    <section id="screen-view" class="view hidden">
+      <div class="screen-bar">
+        <button id="screen-live" class="chip" type="button">▶ Go live</button>
+        <select id="screen-quality" class="chip" title="Quality">
+          <option value="960,45">Data saver</option>
+          <option value="1280,60" selected>Balanced</option>
+          <option value="1920,75">Sharp</option>
+        </select>
+        <button id="screen-zoom" class="chip" type="button" title="Fit to screen / actual size">Fit</button>
+        <button id="screen-control" class="chip" type="button" title="Tap to click on the laptop">🖱 Control: Off</button>
+        <span id="screen-info">Not streaming.</span>
+      </div>
+      <div id="screen-wrap"><img id="screen-img" alt="Laptop screen" draggable="false" /></div>
+      <div id="control-panel">
+        <div class="key-row">
+          <button class="chip" type="button" data-scroll="5">▲ Scroll</button>
+          <button class="chip" type="button" data-scroll="-5">▼ Scroll</button>
+          <button class="chip" type="button" data-key="enter">Enter</button>
+          <button class="chip" type="button" data-key="backspace">⌫</button>
+          <button class="chip" type="button" data-key="esc">Esc</button>
+          <button class="chip" type="button" data-key="tab">Tab</button>
+          <button class="chip" type="button" data-key="left">←</button>
+          <button class="chip" type="button" data-key="up">↑</button>
+          <button class="chip" type="button" data-key="down">↓</button>
+          <button class="chip" type="button" data-key="right">→</button>
+          <button class="chip" type="button" data-key="space">Space</button>
+          <button class="chip" type="button" data-key="win">Win</button>
+          <button class="chip" type="button" data-key="alt+tab">Alt+Tab</button>
+          <button class="chip" type="button" data-key="ctrl+c">Ctrl+C</button>
+          <button class="chip" type="button" data-key="ctrl+v">Ctrl+V</button>
+          <button class="chip" type="button" data-key="ctrl+z">Ctrl+Z</button>
+          <button class="chip" type="button" data-key="ctrl+w">Close tab</button>
+          <button class="chip" type="button" data-key="win+d">Desktop</button>
+        </div>
+        <form id="type-form" class="type-row">
+          <input id="type-input" type="text" placeholder="Type on the laptop..." autocomplete="off" />
+          <button class="primary-btn" type="submit">TYPE</button>
+        </form>
+        <div class="meta">Tap = click · double-tap = double-click · long-press = right-click</div>
+      </div>
     </section>
   </div>
 
@@ -759,6 +820,7 @@
       if (pttListening) pttRecognition.stop();
       wakeEnabled = false; updateWakeToggle(); pauseWake();
       pollTimers.forEach(clearInterval); pollTimers = [];
+      if (typeof stopScreen === "function") stopScreen();
       sessionStorage.removeItem("appu_pin");
       pinInput.value = "";
       pinError.textContent = message;
@@ -804,13 +866,165 @@
 
     /* ---------- Tabs ---------- */
     function showTab(name) {
-      for (const [tab, view, key] of [[tabChat, chatView, "chat"], [tabHud, hudView, "hud"], [tabFiles, filesView, "files"]]) {
+      for (const [tab, view, key] of [[tabChat, chatView, "chat"], [tabHud, hudView, "hud"], [tabFiles, filesView, "files"], [$("tab-screen"), $("screen-view"), "screen"]]) {
         tab.classList.toggle("active", key === name);
         view.classList.toggle("hidden", key !== name);
       }
       if (name === "chat") msgInput.focus();
       if (name === "files" && !filesLoadedOnce) { filesLoadedOnce = true; loadFolder(activeFolder); }
+      if (name === "screen") startScreen(); else stopScreen();
     }
+    $("tab-screen").addEventListener("click", () => showTab("screen"));
+
+    /* ---------- Live laptop screen ---------- */
+    let screenLive = false, screenUrl = null;
+    const screenImg = $("screen-img"), screenInfo = $("screen-info"), screenLiveBtn = $("screen-live");
+
+    async function screenLoop() {
+      let frames = 0, started = performance.now(), bytes = 0;
+      while (screenLive) {
+        const pin = getPin();
+        if (!pin) { stopScreen(); return showLock("Please unlock first."); }
+        const t = performance.now();
+        const [w, q] = $("screen-quality").value.split(",");
+        try {
+          const res = await fetch(`/screen/frame?w=${w}&q=${q}`, { headers: { "X-Appu-Pin": pin }, cache: "no-store" });
+          if (res.status === 401) { stopScreen(); return showLock("Session locked. Please re-enter your PIN."); }
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const blob = await res.blob();
+          const url = URL.createObjectURL(blob);
+          screenImg.src = url;
+          if (screenUrl) URL.revokeObjectURL(screenUrl);
+          screenUrl = url;
+          frames++; bytes += blob.size;
+          const secs = (performance.now() - started) / 1000;
+          if (secs > 2) {
+            screenInfo.innerHTML = "";
+            const dot = document.createElement("span"); dot.className = "live-dot";
+            screenInfo.append(dot, `LIVE · ${(frames / secs).toFixed(1)} fps · ${Math.round(bytes / 1024 / secs)} KB/s`);
+            frames = 0; bytes = 0; started = performance.now();
+          }
+        } catch (error) {
+          screenInfo.textContent = `Connection problem (${error.message}), retrying...`;
+          await new Promise((r) => setTimeout(r, 1500));
+        }
+        const wait = 250 - (performance.now() - t);  // ~4 fps max; slower links self-throttle
+        if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+      }
+    }
+    function startScreen() {
+      if (screenLive) return;
+      screenLive = true;
+      screenLiveBtn.textContent = "■ Stop";
+      screenLiveBtn.classList.add("on");
+      screenInfo.textContent = "Connecting...";
+      screenLoop();
+    }
+    function stopScreen() {
+      screenLive = false;
+      screenLiveBtn.textContent = "▶ Go live";
+      screenLiveBtn.classList.remove("on");
+      screenInfo.textContent = "Not streaming.";
+    }
+    screenLiveBtn.addEventListener("click", () => (screenLive ? stopScreen() : startScreen()));
+    $("screen-zoom").addEventListener("click", (e) => {
+      const wrap = $("screen-wrap");
+      wrap.classList.toggle("actual");
+      e.target.textContent = wrap.classList.contains("actual") ? "Actual" : "Fit";
+    });
+    document.addEventListener("visibilitychange", () => { if (document.hidden) stopScreen(); });
+
+    /* ---------- Remote control ---------- */
+    let controlOn = false;
+    const screenWrap = $("screen-wrap"), controlBtn = $("screen-control");
+
+    async function sendInput(payload) {
+      const pin = getPin();
+      if (!pin) return showLock("Please unlock first.");
+      try {
+        const res = await fetch("/screen/input", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Appu-Pin": pin },
+          body: JSON.stringify(payload),
+        });
+        if (res.status === 401) return showLock("Session locked. Please re-enter your PIN.");
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({}));
+          screenInfo.textContent = err.detail || "Control action failed.";
+        }
+      } catch { screenInfo.textContent = "Control action failed (connection)."; }
+    }
+
+    controlBtn.addEventListener("click", () => {
+      controlOn = !controlOn;
+      controlBtn.classList.toggle("on", controlOn);
+      controlBtn.textContent = controlOn ? "🖱 Control: On" : "🖱 Control: Off";
+      screenWrap.classList.toggle("control", controlOn);
+      $("control-panel").classList.toggle("open", controlOn);
+      if (controlOn && !screenLive) startScreen();
+    });
+
+    function imagePoint(event) {
+      const rect = screenImg.getBoundingClientRect();
+      return {
+        x: Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width)),
+        y: Math.min(1, Math.max(0, (event.clientY - rect.top) / rect.height)),
+      };
+    }
+    function tapRing(event) {
+      const ring = document.createElement("div");
+      ring.className = "tap-ring";
+      ring.style.left = `${event.clientX}px`;
+      ring.style.top = `${event.clientY}px`;
+      document.body.appendChild(ring);
+      setTimeout(() => ring.remove(), 450);
+    }
+
+    let press = null, pendingTap = null;
+    screenImg.addEventListener("pointerdown", (event) => {
+      if (!controlOn) return;
+      event.preventDefault();
+      press = { x: event.clientX, y: event.clientY, t: Date.now(), point: imagePoint(event), long: false };
+      press.timer = setTimeout(() => {  // Long-press = right-click
+        if (!press) return;
+        press.long = true;
+        tapRing(event);
+        sendInput({ action: "click", button: "right", ...press.point });
+        if (navigator.vibrate) navigator.vibrate(30);
+      }, 550);
+    });
+    screenImg.addEventListener("pointermove", (event) => {
+      if (press && Math.hypot(event.clientX - press.x, event.clientY - press.y) > 12) { clearTimeout(press.timer); press = null; }
+    });
+    screenImg.addEventListener("pointerup", (event) => {
+      if (!controlOn || !press) return;
+      clearTimeout(press.timer);
+      const current = press;
+      press = null;
+      if (current.long) return;
+      tapRing(event);
+      if (pendingTap && Date.now() - pendingTap.t < 300) {  // Second tap quickly = double-click
+        clearTimeout(pendingTap.timer);
+        pendingTap = null;
+        return sendInput({ action: "double", ...current.point });
+      }
+      pendingTap = { t: Date.now(), timer: setTimeout(() => { pendingTap = null; sendInput({ action: "click", ...current.point }); }, 260) };
+    });
+    screenImg.addEventListener("contextmenu", (event) => { if (controlOn) event.preventDefault(); });
+
+    $("control-panel").addEventListener("click", (event) => {
+      const btn = event.target.closest("button");
+      if (!btn) return;
+      if (btn.dataset.scroll) sendInput({ action: "scroll", amount: Number(btn.dataset.scroll) });
+      if (btn.dataset.key) sendInput({ action: "key", key: btn.dataset.key });
+    });
+    $("type-form").addEventListener("submit", (event) => {
+      event.preventDefault();
+      const input = $("type-input");
+      if (!input.value) return;
+      sendInput({ action: "type", text: input.value });
+      input.value = "";
+    });
     tabChat.addEventListener("click", () => showTab("chat"));
     tabHud.addEventListener("click", () => showTab("hud"));
     tabFiles.addEventListener("click", () => showTab("files"));
@@ -1046,6 +1260,7 @@
         const data = await res.json();
         for (const item of data.items) {
           lastNotificationId = Math.max(lastNotificationId, item.id);
+          if (item.action === "open_screen") { showTab("screen"); continue; }
           showToast(item);
           logActivity(`${item.title}: ${item.message}`, item.level === "warning");
           if (item.level !== "info") addMessage(`${item.title}\n${item.message}`, "appu alert-msg");

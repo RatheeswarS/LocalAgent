@@ -15,7 +15,8 @@ import psutil
 import truststore
 from dotenv import load_dotenv
 from fastapi import FastAPI, File, Header, HTTPException, Query, UploadFile
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi import Request
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel
 
 # Logs may go to a cp1252 file; never crash on emoji/Unicode in print()
@@ -53,8 +54,21 @@ appu = build_appu(
     reminders=reminders,
     todos=todos,
     notify=lambda title, message: hub.push(title, message, level="reminder"),
+    show_screen=lambda: hub.push("Screen share", "Opening your laptop screen.", speak=False, action="open_screen"),
 )
+screen_viewer = {"last_frame": 0.0, "last_input": 0.0}
 voice = None
+
+
+class RemoteInput(BaseModel):
+    """One remote-control action from the phone. x/y are 0-1 fractions of the screen image."""
+    action: str
+    x: float | None = None
+    y: float | None = None
+    button: str = "left"
+    text: str = ""
+    key: str = ""
+    amount: int = 0
 UPGRADE_RESULT = Path(__file__).resolve().parent.parent / "logs" / "upgrade_result.json"
 
 
@@ -76,6 +90,7 @@ def start_voice() -> None:
         show_orb=os.getenv("APPU_ORB", "on").strip().lower() not in {"off", "0", "false", "no"},
     )
     voice.start()
+    appu.fast_router.orb_control = voice.set_orb_visible
 
     def speak_alert(item: dict) -> None:
         if item.get("speak") and item.get("level") in {"reminder", "warning"}:
@@ -284,6 +299,54 @@ def download_file(
         raise HTTPException(status_code=400, detail=str(err))
 
     return FileResponse(path=target, filename=target.name)
+
+
+@app.get("/screen/frame")
+def screen_frame(
+    request: Request,
+    w: int = Query(default=1280, ge=320, le=2560),
+    q: int = Query(default=60, ge=20, le=90),
+    x_appu_pin: str | None = Header(default=None),
+):
+    """One JPEG of the laptop screen. The phone polls this for a live view."""
+    verify_pin(x_appu_pin)
+    import time as _time
+    from backend.tools.screen_tools import capture_jpeg
+
+    now = _time.time()
+    if now - screen_viewer["last_frame"] > 60:  # New viewing session: tell the person at the laptop
+        client = request.client.host if request.client else "unknown device"
+        hub.push("Screen being viewed", f"Your screen is being viewed remotely from {client}.", level="warning", speak=False)
+    screen_viewer["last_frame"] = now
+    try:
+        frame = capture_jpeg(max_width=w, quality=q)
+    except Exception as error:
+        raise HTTPException(status_code=500, detail=f"Screen capture failed: {error}")
+    return Response(content=frame, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+
+@app.post("/screen/input")
+def screen_input(
+    command: RemoteInput,
+    request: Request,
+    x_appu_pin: str | None = Header(default=None),
+):
+    """Remote control: click, double-click, right-click, scroll, type, or press keys on the laptop."""
+    verify_pin(x_appu_pin)
+    if os.getenv("APPU_REMOTE_CONTROL", "on").strip().lower() in {"off", "0", "false", "no"}:
+        raise HTTPException(status_code=403, detail="Remote control is disabled (APPU_REMOTE_CONTROL=off).")
+    import time as _time
+    from backend.tools.screen_tools import remote_input
+
+    now = _time.time()
+    if now - screen_viewer["last_input"] > 120:  # New control session: alert whoever is at the laptop
+        client = request.client.host if request.client else "unknown device"
+        hub.push("Remote control active", f"Your laptop is being controlled remotely from {client}.", level="warning", speak=False)
+    screen_viewer["last_input"] = now
+    result = remote_input(command.action, command.x, command.y, command.button, command.text, command.key, command.amount)
+    if result["status"] != "success":
+        raise HTTPException(status_code=400, detail=result["message"])
+    return result
 
 
 @app.get("/files/dirs")
