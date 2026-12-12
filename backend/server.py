@@ -151,8 +151,17 @@ def public_report(report: dict) -> dict:
 
 @app.get("/")
 def serve_chat_ui():
-    """Open Appu's mobile-friendly chat webpage."""
-    return FileResponse(FRONTEND_FILE)
+    """Open Appu's mobile-friendly chat webpage (stamped with its version so phones auto-update)."""
+    html = FRONTEND_FILE.read_text(encoding="utf-8").replace("__APPU_UI_VERSION__", ui_version())
+    return Response(content=html, media_type="text/html", headers={"Cache-Control": "no-cache, no-store"})
+
+
+def ui_version() -> str:
+    """Changes whenever frontend/index.html is edited (e.g. by an update or self-upgrade)."""
+    try:
+        return str(int(FRONTEND_FILE.stat().st_mtime))
+    except OSError:
+        return "0"
 
 
 @app.get("/health")
@@ -250,6 +259,7 @@ def get_status(x_appu_pin: str | None = Header(default=None)):
         "open_todos": todos.open_count(),
         "awaiting_confirmation": appu.pending is not None,
         "voice": voice.status() if voice else {"state": "off"},
+        "ui_version": ui_version(),
         "latest_notification_id": hub.latest_id(),
     }
 

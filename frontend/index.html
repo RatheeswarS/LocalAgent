@@ -319,7 +319,7 @@
     .screen-bar { display: flex; gap: 8px; align-items: center; padding: 8px 12px; background: var(--panel); border-bottom: 1px solid var(--line); flex-wrap: wrap; }
     #screen-info { font-size: 0.75rem; color: var(--muted); flex: 1; min-width: 120px; }
     #screen-wrap { flex: 1; overflow: auto; display: flex; align-items: flex-start; justify-content: center; touch-action: pan-x pan-y pinch-zoom; }
-    #screen-img { max-width: 100%; height: auto; display: block; }
+    #screen-img { max-width: 100%; height: auto; display: block; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
     #screen-wrap.actual #screen-img { max-width: none; }
     #screen-wrap.control #screen-img { cursor: crosshair; touch-action: none; }
     #control-panel { display: none; flex-direction: column; gap: 6px; padding: 8px 12px; background: var(--panel); border-top: 1px solid var(--line); }
@@ -525,6 +525,7 @@
   <div id="toast-stack"></div>
 
   <script>
+    const UI_VERSION = "__APPU_UI_VERSION__";  // Filled in by the server; a mismatch means the page was updated
     const $ = (id) => document.getElementById(id);
     const lockScreen = $("lock-screen"), pinForm = $("pin-form"), pinInput = $("pin-input"), pinError = $("pin-error");
     const lockBtn = $("lock-btn"), voiceToggle = $("voice-toggle"), wakeToggle = $("wake-toggle");
@@ -1209,6 +1210,9 @@
         const res = await fetch("/status", { headers: { "X-Appu-Pin": pin } });
         if (res.status === 401) return showLock("Session locked. Please re-enter your PIN.");
         const s = await res.json();
+        if (s.ui_version && s.ui_version !== UI_VERSION && !UI_VERSION.startsWith("__") && !busy) {
+          return location.reload();  // A newer version of the app is on the laptop: load it automatically
+        }
         statusDot.classList.remove("offline");
         statusText.textContent = busy ? "Working" : "Online";
 
