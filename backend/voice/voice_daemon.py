@@ -22,6 +22,20 @@ from backend.core.winutil import run_powershell
 SAMPLE_RATE = 16000
 FRAME = 480  # 30 ms
 
+def log(message: str) -> None:
+    print(f"[Voice] {message}", flush=True)
+
+
+def transcribe(model, audio: np.ndarray) -> str:
+    """Transcribe one utterance; drop low-confidence segments (noise, coughs, TV mumble)."""
+    segments, _info = model.transcribe(
+        audio, language="en", beam_size=1, initial_prompt=f"Hey {assistant_name()}.",
+        condition_on_previous_text=False, without_timestamps=True,
+    )
+    kept = [s.text for s in segments if not (s.no_speech_prob > 0.6 and s.avg_logprob < -1.0)]
+    return " ".join(kept).strip()
+
+
 WAKE_VARIANTS = ["appu", "apu", "appoo", "apoo", "appo", "happu", "uppu", "abu", "a poo", "app who", "app you", "up who"]
 
 
@@ -54,7 +68,7 @@ class UtteranceSegmenter:
     """Adaptive energy VAD: feed 30 ms frames, get back complete utterances as float32 arrays."""
 
     def __init__(self, min_level: float = 0.008, ratio: float = 3.0, start_frames: int = 4,
-                 end_frames: int = 27, preroll: int = 10, max_seconds: float = 15, min_seconds: float = 0.35):
+                 end_frames: int = 36, preroll: int = 10, max_seconds: float = 15, min_seconds: float = 0.35):
         self.min_level, self.ratio = min_level, ratio
         self.start_frames, self.end_frames, self.preroll = start_frames, end_frames, preroll
         self.max_frames = int(max_seconds * SAMPLE_RATE / FRAME)
@@ -107,6 +121,16 @@ def clean_for_speech(text: str, limit: int = 600) -> str:
     return text
 
 
+def chime() -> None:
+    """Short 'I'm listening' tone. Very brief so the mic can stay open while it plays."""
+    try:
+        import winsound
+        winsound.Beep(988, 70)
+        winsound.Beep(1319, 90)
+    except Exception:
+        pass
+
+
 class Speaker:
     """Neural voice via edge-tts (needs internet), falling back to the offline Windows voice."""
 
@@ -121,7 +145,7 @@ class Speaker:
         try:
             self._neural(spoken)
         except Exception as error:
-            print(f"[Voice] neural TTS unavailable ({error}); using Windows voice")
+            log(f"neural TTS unavailable ({error}); using Windows voice")
             run_powershell(
                 "Add-Type -AssemblyName System.Speech; $s = New-Object System.Speech.Synthesis.SpeechSynthesizer;"
                 "$v = $s.GetInstalledVoices() | Where-Object { $_.VoiceInfo.Culture.Name -eq 'en-GB' } | Select-Object -First 1;"
@@ -217,9 +241,11 @@ class Orb:
 
 class VoiceDaemon:
     def __init__(self, handle_command: Callable[[str], dict], model_size: str = "base.en",
-                 voice: str = "en-GB-RyanNeural", show_orb: bool = True):
+                 voice: str = "en-GB-RyanNeural", show_orb: bool = True, command_model_size: str = "small.en"):
         self.handle_command = handle_command
         self.model_size = model_size
+        self.command_model_size = command_model_size
+        self._command_model = None
         self.speaker = Speaker(voice)
         self.show_orb = show_orb
         self.state = "loading"
@@ -277,7 +303,7 @@ class VoiceDaemon:
             try:
                 self.speaker.say(text)
             except Exception as error:
-                print(f"[Voice] speech failed: {error}")
+                log(f"speech failed: {error}")
             finally:
                 time.sleep(0.3)  # Let the room echo die down before listening again
                 self._drain_audio()
@@ -305,11 +331,11 @@ class VoiceDaemon:
             import sounddevice as sd
             from faster_whisper import WhisperModel
 
-            print(f"[Voice] loading speech model '{self.model_size}' (first run downloads it)...")
+            log(f"loading speech model '{self.model_size}' (first run downloads it)...")
             model = WhisperModel(self.model_size, device="cpu", compute_type="int8")
         except Exception as error:
             self.error = f"Voice engine failed to start: {error}"
-            print(f"[Voice] {self.error}")
+            log(self.error)
             self._set_state("muted")
             return
 
@@ -327,13 +353,15 @@ class VoiceDaemon:
             stream.start()
         except Exception as error:
             self.error = f"Microphone unavailable: {error}"
-            print(f"[Voice] {self.error}")
+            log(self.error)
             self._set_state("muted")
             return
 
         self._set_state("idle")
-        print(f"[Voice] online. Say '{assistant_name()}, ...' to talk.")
-        prompt = f"Hey {assistant_name()}."
+        log(f"online. Say '{assistant_name()}, ...' to talk.")
+        if self.command_model_size and self.command_model_size != self.model_size:
+            threading.Thread(target=self._load_command_model, args=(WhisperModel,), daemon=True).start()
+
         while not self._stop.is_set():
             try:
                 frame = self._audio.get(timeout=0.5)
@@ -345,26 +373,45 @@ class VoiceDaemon:
             if utterance is None or self._busy.is_set():
                 continue
 
-            segments, _info = model.transcribe(utterance, language="en", beam_size=1, initial_prompt=prompt,
-                                               condition_on_previous_text=False, without_timestamps=True)
-            text = " ".join(segment.text for segment in segments).strip()
-            if not text or len(text) < 2:
+            in_follow_up = time.time() < self.follow_up_until
+            text = transcribe(model, utterance)
+            if not text:
                 continue
-            print(f"[Voice] heard: {text}")
 
-            if time.time() < self.follow_up_until:
-                command = text
+            if in_follow_up:
+                woke, command = match_wake(text, assistant_name())
+                command = command if woke else text
             else:
                 woke, command = match_wake(text, assistant_name())
                 if not woke:
+                    log(f"ignored (no wake word): {text}")
                     continue
-                if len(command) < 3:
-                    self._follow_up_after_speech = 8
-                    self.say(f"Yes, {user_title()}?")
-                    continue
+
+            if woke and len(command) < 3:
+                log(f"wake word heard ({text!r}); listening for the command")
+                self.follow_up_until = time.time() + 10
+                self._set_state("listening")
+                threading.Thread(target=chime, daemon=True).start()
+                continue
+
+            # Re-transcribe the command with the larger, more accurate model when it's loaded
+            if self._command_model is not None:
+                better = transcribe(self._command_model, utterance)
+                if better:
+                    woke2, command2 = match_wake(better, assistant_name())
+                    command = command2 if woke2 and len(command2) >= 3 else (better if not woke2 else command)
+            log(f"command: {command}")
             self.follow_up_until = 0
             threading.Thread(target=self._run_command, args=(command,), daemon=True).start()
         stream.stop()
+
+    def _load_command_model(self, whisper_cls):
+        try:
+            log(f"loading accurate command model '{self.command_model_size}' in background...")
+            self._command_model = whisper_cls(self.command_model_size, device="cpu", compute_type="int8")
+            log("accurate command model ready.")
+        except Exception as error:
+            log(f"command model unavailable, using '{self.model_size}': {error}")
 
     def _run_command(self, command: str):
         self._busy.set()

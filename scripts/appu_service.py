@@ -71,7 +71,8 @@ def start_appu() -> None:
             stdout=log_handle,
             stderr=subprocess.STDOUT,
             creationflags=flags,
-            env={**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"},
+            env={**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8", "PYTHONUNBUFFERED": "1",
+                 "FOR_DISABLE_CONSOLE_CTRL_HANDLER": "1"},  # stop Intel runtime aborting on console close
         )
 
     PID_FILE.write_text(str(proc.pid), encoding="utf-8")
@@ -156,7 +157,8 @@ def restart_appu(rollback_to: str | None = None) -> None:
         time.sleep(0.5)
     start_appu()
     if is_healthy():
-        result = {"status": "success", "message": "Upgrade installed and Appu restarted successfully."}
+        result = {"status": "success", "message": "Upgrade installed and Appu restarted successfully."
+                  if rollback_to else "Appu restarted successfully."}
     elif rollback_to:
         stop_appu()
         subprocess.run(["git", "reset", "--hard", "-q", rollback_to], cwd=str(PROJECT_ROOT))
@@ -169,8 +171,9 @@ def restart_appu(rollback_to: str | None = None) -> None:
         }
     else:
         result = {"status": "error", "message": "Appu did not come back online. Check logs/appu.log."}
-    LOG_DIR.mkdir(parents=True, exist_ok=True)
-    UPGRADE_RESULT.write_text(json.dumps(result), encoding="utf-8")
+    if rollback_to:  # Only self-upgrades report back through a notification on next boot
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        UPGRADE_RESULT.write_text(json.dumps(result), encoding="utf-8")
     print(result["message"])
 
 

@@ -1,5 +1,9 @@
 import json
 import os
+
+# Intel Fortran runtime (used by the speech model's maths libs) aborts the whole server on a
+# console window-close event unless this is set before those libraries load.
+os.environ.setdefault("FOR_DISABLE_CONSOLE_CTRL_HANDLER", "1")
 import queue
 import secrets
 import sys
@@ -68,6 +72,7 @@ def start_voice() -> None:
         handle_command=appu.handle_request,
         model_size=os.getenv("APPU_WHISPER_MODEL", "base.en"),
         voice=os.getenv("APPU_TTS_VOICE", "en-GB-RyanNeural"),
+        command_model_size=os.getenv("APPU_WHISPER_COMMAND_MODEL", "small.en"),
         show_orb=os.getenv("APPU_ORB", "on").strip().lower() not in {"off", "0", "false", "no"},
     )
     voice.start()
