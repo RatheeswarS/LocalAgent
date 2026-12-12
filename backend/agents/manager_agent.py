@@ -1,22 +1,26 @@
 import json
 from backend.agents.file_agent import FileAgent
 from backend.agents.system_agent import SystemAgent
+from backend.agents.web_agent import WebAgent
 from backend.memory.memory_store import MemoryStore
 from backend.providers.claude_cli import ClaudeCLIProvider
 from backend.skills.skill_loader import SkillLoader
 from backend.tools.file_tools import list_files, read_file, write_file
 from backend.tools.registry import ToolRegistry
+from backend.tools.search_tools import list_approved_folders, search_laptop_files
 from backend.tools.system_tools import (
     get_system_status,
     list_approved_apps,
     open_app,
     open_url,
 )
+from backend.tools.web_tools import fetch_webpage, news_search, web_search
 
 AGENT_DIRECTORY = {
-    "direct": "Answer general questions, greetings, summaries, or explanations without using laptop tools.",
-    "file_agent": "List, read, and create text files inside Appu's approved workspace.",
+    "direct": "Answer general questions, greetings, summaries, or explanations without using laptop or web tools.",
+    "file_agent": "List, read, and create text or markdown files inside Appu's approved workspace.",
     "system_agent": "Open approved Windows apps (calculator, notepad, chrome, edge, vscode, explorer, paint, settings), open http/https URLs in the browser, check live laptop battery/CPU/RAM/disk status, or search for files across approved laptop folders (workspace, Desktop, Documents, Downloads).",
+    "web_agent": "Search the live web, check recent news, and read public webpages to answer up-to-date or research questions.",
     "memory": "Save a new important fact, decision, or preference permanently into Appu's long-term memory.",
     "unsupported": "Use ONLY when the request requires a capability Appu does not have yet (e.g., email, WhatsApp, or deleting files).",
 }
@@ -36,12 +40,12 @@ RULES:
   "subtasks": [
     {{
       "id": 1,
-      "agent": "direct | file_agent | system_agent | memory | unsupported",
+      "agent": "direct | file_agent | system_agent | web_agent | memory | unsupported",
       "instruction": "Clear, specific task instruction for that agent"
     }}
   ]
 }}
-3. Keep simple requests to 1 subtask. Break complex multi-part requests into ordered subtasks.
+3. Keep simple requests to 1 subtask. Break complex multi-part requests into ordered subtasks (e.g., web_agent to research -> file_agent to save a briefing).
 4. For "memory" subtasks, write ONLY the clean fact or preference to save as the instruction.
 5. If one of the Available Skills matches the user's request, set "skill" to its exact name; otherwise set "skill" to null.
 6. Never pretend a capability exists if it is not in Available agents; assign it to "unsupported".
@@ -71,12 +75,14 @@ class ManagerAgent:
         brain: ClaudeCLIProvider,
         file_agent: FileAgent,
         system_agent: SystemAgent | None = None,
+        web_agent: WebAgent | None = None,
         memory: MemoryStore | None = None,
         skills: SkillLoader | None = None,
     ):
         self.brain = brain
         self.file_agent = file_agent
         self.system_agent = system_agent
+        self.web_agent = web_agent
         self.memory = memory
         self.skills = skills
 
@@ -165,6 +171,13 @@ class ManagerAgent:
                 else:
                     output = "System Agent is not connected."
                     subtask["status"] = "failed"
+            elif agent_name == "web_agent":
+                if self.web_agent:
+                    output = self.web_agent.run(full_instruction)
+                    subtask["status"] = "completed"
+                else:
+                    output = "Web Agent is not connected."
+                    subtask["status"] = "failed"
             elif agent_name == "memory":
                 if self.memory:
                     saved = self.memory.save_fact(instruction)
@@ -211,7 +224,7 @@ class ManagerAgent:
         }
 
 
-# Live test: ask ManagerAgent to check laptop health AND open Notepad
+# Live multi-agent test: web research -> save briefing to workspace
 if __name__ == "__main__":
     file_registry = ToolRegistry()
     file_registry.register("list_files", list_files, "List files in workspace.")
@@ -223,20 +236,26 @@ if __name__ == "__main__":
     system_registry.register("open_app", open_app, "Open an approved Windows app.")
     system_registry.register("open_url", open_url, "Open a safe http/https URL.")
     system_registry.register("get_system_status", get_system_status, "Get live CPU, RAM, disk, and battery.")
+    system_registry.register("list_approved_folders", list_approved_folders, "List approved searchable laptop folders.")
+    system_registry.register("search_laptop_files", search_laptop_files, "Search approved laptop folders by filename.")
+
+    web_registry = ToolRegistry()
+    web_registry.register("web_search", web_search, "Search the live web.")
+    web_registry.register("news_search", news_search, "Search recent news articles.")
+    web_registry.register("fetch_webpage", fetch_webpage, "Read text from a public webpage.")
 
     shared_brain = ClaudeCLIProvider()
-    file_agent = FileAgent(brain=shared_brain, registry=file_registry)
-    system_agent = SystemAgent(brain=shared_brain, registry=system_registry)
-    memory = MemoryStore()
-    skills = SkillLoader()
-
     manager = ManagerAgent(
         brain=shared_brain,
-        file_agent=file_agent,
-        system_agent=system_agent,
-        memory=memory,
-        skills=skills,
+        file_agent=FileAgent(brain=shared_brain, registry=file_registry),
+        system_agent=SystemAgent(brain=shared_brain, registry=system_registry),
+        web_agent=WebAgent(brain=shared_brain, registry=web_registry),
+        memory=MemoryStore(),
+        skills=SkillLoader(),
     )
 
-    report = manager.handle_request("Check my laptop's battery and free disk space, and open Notepad.")
+    report = manager.handle_request(
+        "Research what Tailscale Serve does and save a short briefing as tailscale_brief.md in my workspace."
+    )
+    print(f"\n=== SKILL USED: {report.get('skill_used')} ===")
     print(f"\n=== APPU'S FINAL ANSWER ===\n{report['final_answer']}")

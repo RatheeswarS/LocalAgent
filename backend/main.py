@@ -1,6 +1,7 @@
 from backend.agents.file_agent import FileAgent
 from backend.agents.manager_agent import ManagerAgent
 from backend.agents.system_agent import SystemAgent
+from backend.agents.web_agent import WebAgent
 from backend.memory.memory_store import MemoryStore
 from backend.providers.claude_cli import ClaudeCLIProvider
 from backend.skills.skill_loader import SkillLoader
@@ -13,6 +14,7 @@ from backend.tools.system_tools import (
     open_app,
     open_url,
 )
+from backend.tools.web_tools import fetch_webpage, news_search, web_search
 
 
 def build_appu() -> ManagerAgent:
@@ -30,9 +32,15 @@ def build_appu() -> ManagerAgent:
     system_registry.register("list_approved_folders", list_approved_folders, "List approved searchable laptop folders.")
     system_registry.register("search_laptop_files", search_laptop_files, "Search approved laptop folders by filename.")
 
+    web_registry = ToolRegistry()
+    web_registry.register("web_search", web_search, "Search the live web.")
+    web_registry.register("news_search", news_search, "Search recent news articles.")
+    web_registry.register("fetch_webpage", fetch_webpage, "Read text from a public webpage.")
+
     shared_brain = ClaudeCLIProvider()
     file_agent = FileAgent(brain=shared_brain, registry=file_registry)
     system_agent = SystemAgent(brain=shared_brain, registry=system_registry)
+    web_agent = WebAgent(brain=shared_brain, registry=web_registry)
     memory = MemoryStore()
     skills = SkillLoader()
 
@@ -40,6 +48,7 @@ def build_appu() -> ManagerAgent:
         brain=shared_brain,
         file_agent=file_agent,
         system_agent=system_agent,
+        web_agent=web_agent,
         memory=memory,
         skills=skills,
     )
@@ -48,7 +57,7 @@ def build_appu() -> ManagerAgent:
 def main():
     print("Booting Appu...")
     appu = build_appu()
-    print("Appu is online with files, laptop control, search, memory, and skills! Type 'exit' to quit.")
+    print("Appu is online with files, laptop control, web research, memory, and skills! Type 'exit' to quit.")
 
     while True:
         user_input = input("\nYou: ").strip()
