@@ -1,16 +1,24 @@
 import json
 from backend.agents.file_agent import FileAgent
+from backend.agents.system_agent import SystemAgent
 from backend.memory.memory_store import MemoryStore
 from backend.providers.claude_cli import ClaudeCLIProvider
 from backend.skills.skill_loader import SkillLoader
 from backend.tools.file_tools import list_files, read_file, write_file
 from backend.tools.registry import ToolRegistry
+from backend.tools.system_tools import (
+    get_system_status,
+    list_approved_apps,
+    open_app,
+    open_url,
+)
 
 AGENT_DIRECTORY = {
     "direct": "Answer general questions, greetings, summaries, or explanations without using laptop tools.",
     "file_agent": "List, read, and create text files inside Appu's approved workspace.",
+    "system_agent": "Open approved Windows apps (calculator, notepad, chrome, edge, vscode, explorer, paint, settings), open http/https URLs in the browser, check live laptop battery/CPU/RAM/disk status, or search for files across approved laptop folders (workspace, Desktop, Documents, Downloads).",
     "memory": "Save a new important fact, decision, or preference permanently into Appu's long-term memory.",
-    "unsupported": "Use ONLY when the request requires a capability Appu does not have yet (e.g., email, WhatsApp, web browsing, or opening Windows apps).",
+    "unsupported": "Use ONLY when the request requires a capability Appu does not have yet (e.g., email, WhatsApp, or deleting files).",
 }
 
 PLANNER_SYSTEM_PROMPT = f"""You are Appu's Manager (Orchestrator) Agent.
@@ -28,7 +36,7 @@ RULES:
   "subtasks": [
     {{
       "id": 1,
-      "agent": "direct | file_agent | memory | unsupported",
+      "agent": "direct | file_agent | system_agent | memory | unsupported",
       "instruction": "Clear, specific task instruction for that agent"
     }}
   ]
@@ -62,11 +70,13 @@ class ManagerAgent:
         self,
         brain: ClaudeCLIProvider,
         file_agent: FileAgent,
+        system_agent: SystemAgent | None = None,
         memory: MemoryStore | None = None,
         skills: SkillLoader | None = None,
     ):
         self.brain = brain
         self.file_agent = file_agent
+        self.system_agent = system_agent
         self.memory = memory
         self.skills = skills
 
@@ -117,7 +127,6 @@ class ManagerAgent:
         plan = plan_result["plan"]
         subtasks = plan.get("subtasks", [])
 
-        # Load the full skill playbook if the planner matched one
         skill_name = plan.get("skill")
         skill_text = self.skills.get_skill(skill_name) if self.skills else None
         if skill_text:
@@ -149,6 +158,13 @@ class ManagerAgent:
             if agent_name == "file_agent":
                 output = self.file_agent.run(full_instruction)
                 subtask["status"] = "completed"
+            elif agent_name == "system_agent":
+                if self.system_agent:
+                    output = self.system_agent.run(full_instruction)
+                    subtask["status"] = "completed"
+                else:
+                    output = "System Agent is not connected."
+                    subtask["status"] = "failed"
             elif agent_name == "memory":
                 if self.memory:
                     saved = self.memory.save_fact(instruction)
@@ -195,24 +211,32 @@ class ManagerAgent:
         }
 
 
-# Live test: ask Appu to run the workspace_audit skill
+# Live test: ask ManagerAgent to check laptop health AND open Notepad
 if __name__ == "__main__":
-    registry = ToolRegistry()
-    registry.register("list_files", list_files, "List files in workspace.")
-    registry.register("read_file", read_file, "Read a file in workspace.")
-    registry.register("write_file", write_file, "Create a file in workspace.")
+    file_registry = ToolRegistry()
+    file_registry.register("list_files", list_files, "List files in workspace.")
+    file_registry.register("read_file", read_file, "Read a file in workspace.")
+    file_registry.register("write_file", write_file, "Create a file in workspace.")
+
+    system_registry = ToolRegistry()
+    system_registry.register("list_approved_apps", list_approved_apps, "List approved Windows apps.")
+    system_registry.register("open_app", open_app, "Open an approved Windows app.")
+    system_registry.register("open_url", open_url, "Open a safe http/https URL.")
+    system_registry.register("get_system_status", get_system_status, "Get live CPU, RAM, disk, and battery.")
 
     shared_brain = ClaudeCLIProvider()
-    file_agent = FileAgent(brain=shared_brain, registry=registry)
+    file_agent = FileAgent(brain=shared_brain, registry=file_registry)
+    system_agent = SystemAgent(brain=shared_brain, registry=system_registry)
     memory = MemoryStore()
     skills = SkillLoader()
+
     manager = ManagerAgent(
         brain=shared_brain,
         file_agent=file_agent,
+        system_agent=system_agent,
         memory=memory,
         skills=skills,
     )
 
-    report = manager.handle_request("Run a workspace audit for me.")
-    print(f"\n=== SKILL USED: {report.get('skill_used')} ===")
+    report = manager.handle_request("Check my laptop's battery and free disk space, and open Notepad.")
     print(f"\n=== APPU'S FINAL ANSWER ===\n{report['final_answer']}")
