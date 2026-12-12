@@ -15,17 +15,18 @@
       flex-direction: column;
     }
     header {
-      padding: 14px 18px;
+      padding: 12px 16px;
       background: #111827;
       border-bottom: 1px solid #1e293b;
       display: flex;
       justify-content: space-between;
       align-items: center;
+      gap: 10px;
     }
     header h1 { font-size: 1.1rem; color: #38bdf8; letter-spacing: 0.5px; }
-    .header-right { display: flex; align-items: center; gap: 10px; }
+    .header-right { display: flex; align-items: center; gap: 8px; }
     .badge {
-      font-size: 0.75rem;
+      font-size: 0.72rem;
       padding: 4px 10px;
       border-radius: 999px;
       background: #064e3b;
@@ -40,6 +41,40 @@
       color: #cbd5e1;
       cursor: pointer;
     }
+
+    /* Top Mode Switcher (Chat / Files) */
+    .mode-tabs {
+      display: flex;
+      background: #0f172a;
+      border-bottom: 1px solid #1e293b;
+    }
+    .mode-tab {
+      flex: 1;
+      padding: 10px;
+      border: none;
+      background: transparent;
+      color: #94a3b8;
+      font-weight: 600;
+      font-size: 0.9rem;
+      cursor: pointer;
+      border-bottom: 2px solid transparent;
+    }
+    .mode-tab.active {
+      color: #38bdf8;
+      border-bottom-color: #38bdf8;
+      background: #111827;
+    }
+
+    /* Views */
+    .view {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+    }
+    .view.hidden { display: none; }
+
+    /* Chat View */
     #chat {
       flex: 1;
       overflow-y: auto;
@@ -67,28 +102,130 @@
       background: #111827;
       border-top: 1px solid #1e293b;
     }
-    input {
+    input[type="text"], input[type="password"] {
       flex: 1;
-      padding: 12px 14px;
+      padding: 11px 14px;
       border-radius: 10px;
       border: 1px solid #334155;
       background: #0f172a;
       color: #f8fafc;
-      font-size: 1rem;
+      font-size: 0.95rem;
       outline: none;
     }
     input:focus { border-color: #38bdf8; }
-    button[type="submit"] {
-      padding: 12px 18px;
+    .primary-btn {
+      padding: 11px 16px;
       border: none;
       border-radius: 10px;
       background: #38bdf8;
       color: #0b1120;
       font-weight: 700;
-      font-size: 0.95rem;
+      font-size: 0.9rem;
       cursor: pointer;
+      white-space: nowrap;
     }
-    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    .primary-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+
+    /* Files View */
+    .files-toolbar {
+      padding: 12px 14px;
+      background: #111827;
+      border-bottom: 1px solid #1e293b;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .upload-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    #upload-status {
+      font-size: 0.82rem;
+      color: #94a3b8;
+      flex: 1;
+      min-width: 140px;
+    }
+    .search-row {
+      display: flex;
+      gap: 8px;
+    }
+    .folder-pills {
+      display: flex;
+      gap: 8px;
+      overflow-x: auto;
+      padding-bottom: 2px;
+    }
+    .pill {
+      padding: 6px 12px;
+      border-radius: 999px;
+      border: 1px solid #334155;
+      background: #0f172a;
+      color: #cbd5e1;
+      font-size: 0.82rem;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .pill.active {
+      background: #0369a1;
+      border-color: #38bdf8;
+      color: #ffffff;
+    }
+    #file-list {
+      flex: 1;
+      overflow-y: auto;
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .file-card {
+      background: #1e293b;
+      border: 1px solid #334155;
+      border-radius: 12px;
+      padding: 12px 14px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+    }
+    .file-info { min-width: 0; flex: 1; }
+    .file-name {
+      font-weight: 600;
+      font-size: 0.92rem;
+      color: #f8fafc;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .file-sub {
+      font-size: 0.78rem;
+      color: #94a3b8;
+      margin-top: 3px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .dl-btn {
+      padding: 8px 12px;
+      border: 1px solid #38bdf8;
+      border-radius: 8px;
+      background: #0f172a;
+      color: #38bdf8;
+      font-weight: 600;
+      font-size: 0.82rem;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .dl-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+    .empty-state {
+      text-align: center;
+      color: #94a3b8;
+      font-size: 0.9rem;
+      padding: 28px 12px;
+    }
 
     /* PIN Lock Screen */
     #lock-screen {
@@ -127,7 +264,7 @@
       <p>Enter your secret PIN to access your laptop assistant.</p>
       <form id="pin-form">
         <input id="pin-input" type="password" placeholder="Enter PIN" autocomplete="off" required />
-        <button type="submit">Unlock Appu</button>
+        <button class="primary-btn" type="submit">Unlock Appu</button>
       </form>
       <div id="pin-error"></div>
     </div>
@@ -141,14 +278,49 @@
     </div>
   </header>
 
-  <main id="chat">
-    <div class="msg appu">Appu is unlocked and online. What would you like me to do on your laptop?</div>
-  </main>
+  <nav class="mode-tabs">
+    <button id="tab-chat" class="mode-tab active" type="button">Chat</button>
+    <button id="tab-files" class="mode-tab" type="button">Files</button>
+  </nav>
 
-  <form id="chat-form">
-    <input id="msg-input" type="text" placeholder="Ask Appu anything..." autocomplete="off" required />
-    <button id="send-btn" type="submit">Send</button>
-  </form>
+  <!-- CHAT VIEW -->
+  <section id="chat-view" class="view">
+    <main id="chat">
+      <div class="msg appu">Appu is unlocked and online. Chat with me here, or switch to the Files tab to download or upload laptop files.</div>
+    </main>
+
+    <form id="chat-form">
+      <input id="msg-input" type="text" placeholder="Ask Appu anything..." autocomplete="off" required />
+      <button id="send-btn" class="primary-btn" type="submit">Send</button>
+    </form>
+  </section>
+
+  <!-- FILES VIEW -->
+  <section id="files-view" class="view hidden">
+    <div class="files-toolbar">
+      <div class="upload-row">
+        <input id="upload-input" type="file" hidden />
+        <button id="upload-btn" class="primary-btn" type="button">+ Upload to Laptop</button>
+        <span id="upload-status">Uploads save to workspace/uploads/</span>
+      </div>
+
+      <form id="file-search-form" class="search-row">
+        <input id="file-search-input" type="text" placeholder="Search laptop files (e.g. CD, pdf, notes)..." autocomplete="off" />
+        <button class="primary-btn" type="submit">Search</button>
+      </form>
+
+      <div id="folder-pills" class="folder-pills">
+        <button class="pill active" data-folder="workspace" type="button">Workspace</button>
+        <button class="pill" data-folder="downloads" type="button">Downloads</button>
+        <button class="pill" data-folder="documents" type="button">Documents</button>
+        <button class="pill" data-folder="desktop" type="button">Desktop</button>
+      </div>
+    </div>
+
+    <div id="file-list">
+      <div class="empty-state">Select a folder or search to view laptop files.</div>
+    </div>
+  </section>
 
   <script>
     const lockScreen = document.getElementById("lock-screen");
@@ -157,10 +329,30 @@
     const pinError = document.getElementById("pin-error");
     const lockBtn = document.getElementById("lock-btn");
 
+    const tabChat = document.getElementById("tab-chat");
+    const tabFiles = document.getElementById("tab-files");
+    const chatView = document.getElementById("chat-view");
+    const filesView = document.getElementById("files-view");
+
     const chatBox = document.getElementById("chat");
     const chatForm = document.getElementById("chat-form");
     const msgInput = document.getElementById("msg-input");
     const sendBtn = document.getElementById("send-btn");
+
+    const uploadInput = document.getElementById("upload-input");
+    const uploadBtn = document.getElementById("upload-btn");
+    const uploadStatus = document.getElementById("upload-status");
+    const searchForm = document.getElementById("file-search-form");
+    const searchInput = document.getElementById("file-search-input");
+    const folderPills = document.getElementById("folder-pills");
+    const fileList = document.getElementById("file-list");
+
+    let activeFolder = "workspace";
+    let filesLoadedOnce = false;
+
+    function getPin() {
+      return sessionStorage.getItem("appu_pin");
+    }
 
     function showLock(message = "") {
       sessionStorage.removeItem("appu_pin");
@@ -177,7 +369,7 @@
     }
 
     async function verifyStoredPin() {
-      const savedPin = sessionStorage.getItem("appu_pin");
+      const savedPin = getPin();
       if (!savedPin) return showLock();
       try {
         const res = await fetch("/verify", {
@@ -195,7 +387,6 @@
       event.preventDefault();
       const enteredPin = pinInput.value.trim();
       pinError.textContent = "Checking...";
-
       try {
         const res = await fetch("/verify", {
           method: "POST",
@@ -215,6 +406,27 @@
 
     lockBtn.addEventListener("click", () => showLock("Appu locked."));
 
+    /* Mode Switching */
+    tabChat.addEventListener("click", () => {
+      tabChat.classList.add("active");
+      tabFiles.classList.remove("active");
+      chatView.classList.remove("hidden");
+      filesView.classList.add("hidden");
+      msgInput.focus();
+    });
+
+    tabFiles.addEventListener("click", () => {
+      tabFiles.classList.add("active");
+      tabChat.classList.remove("active");
+      filesView.classList.remove("hidden");
+      chatView.classList.add("hidden");
+      if (!filesLoadedOnce) {
+        filesLoadedOnce = true;
+        loadFolder(activeFolder);
+      }
+    });
+
+    /* Chat Functions */
     function addMessage(text, sender, subtasks = []) {
       const bubble = document.createElement("div");
       bubble.className = `msg ${sender}`;
@@ -235,7 +447,7 @@
     chatForm.addEventListener("submit", async (event) => {
       event.preventDefault();
       const message = msgInput.value.trim();
-      const pin = sessionStorage.getItem("appu_pin");
+      const pin = getPin();
       if (!message || !pin) return showLock("Please unlock Appu first.");
 
       addMessage(message, "user");
@@ -254,11 +466,7 @@
         });
 
         thinkingBubble.remove();
-
-        if (response.status === 401) {
-          showLock("Session locked. Please re-enter your PIN.");
-          return;
-        }
+        if (response.status === 401) return showLock("Session locked. Please re-enter your PIN.");
 
         const data = await response.json();
         addMessage(data.reply || "No response received.", "appu", data.subtasks || []);
@@ -268,6 +476,172 @@
       } finally {
         sendBtn.disabled = false;
         msgInput.focus();
+      }
+    });
+
+    /* File Transfer Functions */
+    function renderFiles(items, emptyText = "No files found.") {
+      fileList.innerHTML = "";
+      if (!items || items.length === 0) {
+        const empty = document.createElement("div");
+        empty.className = "empty-state";
+        empty.textContent = emptyText;
+        fileList.appendChild(empty);
+        return;
+      }
+
+      for (const item of items) {
+        const card = document.createElement("div");
+        card.className = "file-card";
+
+        const info = document.createElement("div");
+        info.className = "file-info";
+
+        const nameEl = document.createElement("div");
+        nameEl.className = "file-name";
+        nameEl.textContent = item.name;
+
+        const subEl = document.createElement("div");
+        subEl.className = "file-sub";
+        subEl.textContent = `${item.folder} / ${item.relative_path} • ${item.size_kb} KB`;
+
+        info.appendChild(nameEl);
+        info.appendChild(subEl);
+
+        const dlBtn = document.createElement("button");
+        dlBtn.className = "dl-btn";
+        dlBtn.type = "button";
+        dlBtn.textContent = "Download";
+        dlBtn.addEventListener("click", () => downloadFile(item, dlBtn));
+
+        card.appendChild(info);
+        card.appendChild(dlBtn);
+        fileList.appendChild(card);
+      }
+    }
+
+    async function loadFolder(folder) {
+      const pin = getPin();
+      if (!pin) return showLock("Please unlock Appu first.");
+
+      activeFolder = folder;
+      for (const pill of folderPills.querySelectorAll(".pill")) {
+        pill.classList.toggle("active", pill.dataset.folder === folder);
+      }
+
+      fileList.innerHTML = '<div class="empty-state">Loading files...</div>';
+      try {
+        const res = await fetch(`/files/list?folder=${encodeURIComponent(folder)}`, {
+          headers: { "X-Appu-Pin": pin },
+        });
+        if (res.status === 401) return showLock("Session locked. Please re-enter your PIN.");
+        const data = await res.json();
+        renderFiles(data.files, `No files found in ${folder}.`);
+      } catch {
+        fileList.innerHTML = '<div class="empty-state">Could not load folder from laptop.</div>';
+      }
+    }
+
+    folderPills.addEventListener("click", (event) => {
+      const btn = event.target.closest(".pill");
+      if (!btn) return;
+      searchInput.value = "";
+      loadFolder(btn.dataset.folder);
+    });
+
+    searchForm.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const query = searchInput.value.trim();
+      if (!query) return loadFolder(activeFolder);
+
+      const pin = getPin();
+      if (!pin) return showLock("Please unlock Appu first.");
+
+      for (const pill of folderPills.querySelectorAll(".pill")) {
+        pill.classList.remove("active");
+      }
+      fileList.innerHTML = '<div class="empty-state">Searching approved laptop folders...</div>';
+
+      try {
+        const res = await fetch(`/files/search?query=${encodeURIComponent(query)}&folder=all`, {
+          headers: { "X-Appu-Pin": pin },
+        });
+        if (res.status === 401) return showLock("Session locked. Please re-enter your PIN.");
+        const data = await res.json();
+        renderFiles(data.matches, `No files matching "${query}".`);
+      } catch {
+        fileList.innerHTML = '<div class="empty-state">Search failed. Is uvicorn running?</div>';
+      }
+    });
+
+    async function downloadFile(item, button) {
+      const pin = getPin();
+      if (!pin) return showLock("Please unlock Appu first.");
+
+      button.disabled = true;
+      button.textContent = "Saving...";
+
+      try {
+        const url = `/files/download?folder=${encodeURIComponent(item.folder)}&path=${encodeURIComponent(item.relative_path)}`;
+        const res = await fetch(url, { headers: { "X-Appu-Pin": pin } });
+        if (res.status === 401) return showLock("Session locked. Please re-enter your PIN.");
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({ detail: "Download blocked." }));
+          alert(err.detail || "Could not download file.");
+          return;
+        }
+
+        const blob = await res.blob();
+        const blobUrl = URL.createObjectURL(blob);
+        const link = document.createElement("a");
+        link.href = blobUrl;
+        link.download = item.name;
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        setTimeout(() => URL.revokeObjectURL(blobUrl), 1500);
+      } catch {
+        alert("Download failed. Check your connection to Appu.");
+      } finally {
+        button.disabled = false;
+        button.textContent = "Download";
+      }
+    }
+
+    uploadBtn.addEventListener("click", () => uploadInput.click());
+
+    uploadInput.addEventListener("change", async () => {
+      const file = uploadInput.files[0];
+      if (!file) return;
+
+      const pin = getPin();
+      if (!pin) return showLock("Please unlock Appu first.");
+
+      uploadBtn.disabled = true;
+      uploadStatus.textContent = `Uploading ${file.name}...`;
+
+      const formData = new FormData();
+      formData.append("file", file);
+
+      try {
+        const res = await fetch("/files/upload", {
+          method: "POST",
+          headers: { "X-Appu-Pin": pin },
+          body: formData,
+        });
+        if (res.status === 401) return showLock("Session locked. Please re-enter your PIN.");
+
+        const data = await res.json();
+        if (!res.ok) {
+          uploadStatus.textContent = `Upload failed: ${data.detail || "Unknown error"}`;
+        } else {
+          uploadStatus.textContent = `Saved to ${data.saved_to} (${data.size_kb} KB)`;
+        }
+      } catch {
+        uploadStatus.textContent = "Upload failed. Is uvicorn running?";
+      } finally {
+        uploadBtn.disabled = false;
+        uploadInput.value = "";
       }
     });
 
