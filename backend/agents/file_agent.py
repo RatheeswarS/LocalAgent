@@ -32,7 +32,7 @@ def parse_json_decision(raw_text: str) -> dict:
 class FileAgent:
     """Autonomous File Management Agent powered by a Think -> Act -> Observe loop."""
 
-    def __init__(self, brain: ClaudeCLIProvider, registry: ToolRegistry, max_steps: int = 5):
+    def __init__(self, brain: ClaudeCLIProvider, registry: ToolRegistry, max_steps: int = 12):
         self.brain = brain
         self.registry = registry
         self.max_steps = max_steps

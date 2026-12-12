@@ -1,12 +1,15 @@
 import json
 from backend.agents.file_agent import FileAgent
+from backend.memory.memory_store import MemoryStore
 from backend.providers.claude_cli import ClaudeCLIProvider
+from backend.skills.skill_loader import SkillLoader
 from backend.tools.file_tools import list_files, read_file, write_file
 from backend.tools.registry import ToolRegistry
 
 AGENT_DIRECTORY = {
     "direct": "Answer general questions, greetings, summaries, or explanations without using laptop tools.",
     "file_agent": "List, read, and create text files inside Appu's approved workspace.",
+    "memory": "Save a new important fact, decision, or preference permanently into Appu's long-term memory.",
     "unsupported": "Use ONLY when the request requires a capability Appu does not have yet (e.g., email, WhatsApp, web browsing, or opening Windows apps).",
 }
 
@@ -21,21 +24,24 @@ RULES:
 2. Use this exact JSON structure:
 {{
   "goal": "Short summary of the user's request",
+  "skill": "exact_skill_name_or_null",
   "subtasks": [
     {{
       "id": 1,
-      "agent": "direct | file_agent | unsupported",
+      "agent": "direct | file_agent | memory | unsupported",
       "instruction": "Clear, specific task instruction for that agent"
     }}
   ]
 }}
 3. Keep simple requests to 1 subtask. Break complex multi-part requests into ordered subtasks.
-4. Never pretend a capability exists if it is not in Available agents; assign it to "unsupported".
+4. For "memory" subtasks, write ONLY the clean fact or preference to save as the instruction.
+5. If one of the Available Skills matches the user's request, set "skill" to its exact name; otherwise set "skill" to null.
+6. Never pretend a capability exists if it is not in Available agents; assign it to "unsupported".
 """
 
 DIRECT_SYSTEM_PROMPT = (
     "You are Appu, a helpful local Windows personal AI assistant. "
-    "Complete the given instruction clearly and concisely."
+    "Use the user's saved memory and any provided skill playbook naturally, and answer clearly and concisely."
 )
 
 
@@ -50,16 +56,34 @@ def parse_json_object(raw_text: str) -> dict:
 
 
 class ManagerAgent:
-    """Central orchestrator that plans, delegates, tracks, and reports tasks."""
+    """Central orchestrator that plans, loads skills, delegates, tracks, and remembers tasks."""
 
-    def __init__(self, brain: ClaudeCLIProvider, file_agent: FileAgent):
-        # Shares one brain across the Manager and its specialist agents
+    def __init__(
+        self,
+        brain: ClaudeCLIProvider,
+        file_agent: FileAgent,
+        memory: MemoryStore | None = None,
+        skills: SkillLoader | None = None,
+    ):
         self.brain = brain
         self.file_agent = file_agent
+        self.memory = memory
+        self.skills = skills
 
-    def create_plan(self, user_request: str) -> dict:
+    def create_plan(
+        self,
+        user_request: str,
+        memory_context: str = "",
+        skills_catalog: str = "",
+    ) -> dict:
         """Turn a natural-language request into a tracked execution plan."""
-        prompt = f"User request: {user_request}\n\nCreate the JSON execution plan:"
+        prompt = ""
+        if memory_context:
+            prompt += f"Known memory about the user:\n{memory_context}\n\n"
+        if skills_catalog:
+            prompt += f"Available Skills:\n{skills_catalog}\n\n"
+        prompt += f"User request: {user_request}\n\nCreate the JSON execution plan:"
+
         response = self.brain.ask(prompt, system_prompt=PLANNER_SYSTEM_PROMPT)
 
         if response["status"] != "success":
@@ -77,15 +101,28 @@ class ManagerAgent:
         return {"status": "success", "plan": plan}
 
     def handle_request(self, user_request: str) -> dict:
-        """Plan a request, delegate each subtask, track status, and return the final report."""
+        """Plan a request with memory and skills, run each subtask, and log the conversation."""
         print(f"\n[Manager] Planning request: {user_request}")
-        plan_result = self.create_plan(user_request)
+        memory_context = self.memory.load_context() if self.memory else ""
+        skills_catalog = self.skills.load_catalog() if self.skills else ""
 
+        plan_result = self.create_plan(
+            user_request,
+            memory_context=memory_context,
+            skills_catalog=skills_catalog,
+        )
         if plan_result["status"] != "success":
             return {"status": "error", "final_answer": plan_result["message"], "plan": None}
 
         plan = plan_result["plan"]
         subtasks = plan.get("subtasks", [])
+
+        # Load the full skill playbook if the planner matched one
+        skill_name = plan.get("skill")
+        skill_text = self.skills.get_skill(skill_name) if self.skills else None
+        if skill_text:
+            print(f"[Manager] Loaded skill playbook: {skill_name}")
+
         completed_results: list[str] = []
 
         for subtask in subtasks:
@@ -93,24 +130,40 @@ class ManagerAgent:
             agent_name = subtask.get("agent")
             instruction = subtask.get("instruction", "")
 
-            # Execution tracking: mark this subtask as running
             subtask["status"] = "running"
             print(f"\n[Manager] Subtask {step_id} -> {agent_name}: {instruction}")
 
-            # Agent communication: pass previous subtask outputs as context
             full_instruction = instruction
+            if skill_text:
+                full_instruction = (
+                    f"Follow this skill playbook closely:\n{skill_text}\n\n"
+                    f"Your current task:\n{full_instruction}"
+                )
             if completed_results:
                 context_block = "\n".join(completed_results)
                 full_instruction = (
                     f"Results from earlier subtasks:\n{context_block}\n\n"
-                    f"Your current task:\n{instruction}"
+                    f"{full_instruction}"
                 )
 
             if agent_name == "file_agent":
                 output = self.file_agent.run(full_instruction)
                 subtask["status"] = "completed"
+            elif agent_name == "memory":
+                if self.memory:
+                    saved = self.memory.save_fact(instruction)
+                    output = saved["message"]
+                    subtask["status"] = "completed" if saved["status"] == "success" else "failed"
+                else:
+                    output = "Memory store is not connected."
+                    subtask["status"] = "failed"
             elif agent_name == "direct":
-                reply = self.brain.ask(full_instruction, system_prompt=DIRECT_SYSTEM_PROMPT)
+                direct_prompt = (
+                    f"Known memory about the user:\n{memory_context}\n\n{full_instruction}"
+                    if memory_context
+                    else full_instruction
+                )
+                reply = self.brain.ask(direct_prompt, system_prompt=DIRECT_SYSTEM_PROMPT)
                 if reply["status"] == "success":
                     output = reply["reply"]
                     subtask["status"] = "completed"
@@ -129,15 +182,20 @@ class ManagerAgent:
             print(f"[Manager] Subtask {step_id} finished [{subtask['status']}].")
 
         final_answer = subtasks[-1]["output"] if subtasks else "No subtasks were generated."
+
+        if self.memory:
+            self.memory.log_interaction(user_request, final_answer)
+
         return {
             "status": "success",
             "goal": plan.get("goal"),
+            "skill_used": skill_name if skill_text else None,
             "subtasks": subtasks,
             "final_answer": final_answer,
         }
 
 
-# End-to-end test: let ManagerAgent plan AND execute a real multi-step file task
+# Live test: ask Appu to run the workspace_audit skill
 if __name__ == "__main__":
     registry = ToolRegistry()
     registry.register("list_files", list_files, "List files in workspace.")
@@ -146,13 +204,15 @@ if __name__ == "__main__":
 
     shared_brain = ClaudeCLIProvider()
     file_agent = FileAgent(brain=shared_brain, registry=registry)
-    manager = ManagerAgent(brain=shared_brain, file_agent=file_agent)
+    memory = MemoryStore()
+    skills = SkillLoader()
+    manager = ManagerAgent(
+        brain=shared_brain,
+        file_agent=file_agent,
+        memory=memory,
+        skills=skills,
+    )
 
-    task = "Read summary.txt in my workspace and create a new file notes.txt with 2 short bullet points."
-    report = manager.handle_request(task)
-
-    print("\n=== EXECUTION SUMMARY ===")
-    for step in report.get("subtasks", []):
-        print(f"Subtask {step['id']} [{step['agent']}] -> {step['status']}")
-
+    report = manager.handle_request("Run a workspace audit for me.")
+    print(f"\n=== SKILL USED: {report.get('skill_used')} ===")
     print(f"\n=== APPU'S FINAL ANSWER ===\n{report['final_answer']}")

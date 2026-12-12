@@ -1,12 +1,14 @@
 from backend.agents.file_agent import FileAgent
 from backend.agents.manager_agent import ManagerAgent
+from backend.memory.memory_store import MemoryStore
 from backend.providers.claude_cli import ClaudeCLIProvider
+from backend.skills.skill_loader import SkillLoader
 from backend.tools.file_tools import list_files, read_file, write_file
 from backend.tools.registry import ToolRegistry
 
 
 def build_appu() -> ManagerAgent:
-    """Assemble Appu's tools, shared brain, file agent, and manager in one place."""
+    """Assemble Appu's tools, memory, skills, shared brain, file agent, and manager."""
     registry = ToolRegistry()
     registry.register("list_files", list_files, "List files in workspace.")
     registry.register("read_file", read_file, "Read a file in workspace.")
@@ -14,13 +16,20 @@ def build_appu() -> ManagerAgent:
 
     shared_brain = ClaudeCLIProvider()
     file_agent = FileAgent(brain=shared_brain, registry=registry)
-    return ManagerAgent(brain=shared_brain, file_agent=file_agent)
+    memory = MemoryStore()
+    skills = SkillLoader()
+    return ManagerAgent(
+        brain=shared_brain,
+        file_agent=file_agent,
+        memory=memory,
+        skills=skills,
+    )
 
 
 def main():
     print("Booting Appu...")
     appu = build_appu()
-    print("Appu is online! Type a command (or 'exit' to quit).")
+    print("Appu is online with memory and skills! Type a command (or 'exit' to quit).")
 
     while True:
         user_input = input("\nYou: ").strip()
