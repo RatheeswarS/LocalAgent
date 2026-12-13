@@ -5,10 +5,11 @@ Every function returns {"status": ..., "message": ...} so it works as a tool or 
 """
 import ctypes
 import os
+import re
 import time
 from pathlib import Path
 
-from backend.tools.screen_tools import BROWSER_PROCESSES, KEYS, _key, _send, _top_window_for, force_foreground
+from backend.tools.screen_tools import BROWSER_PROCESSES, KEYS, _key, _send, _top_window_for, force_foreground, remote_input
 
 user32 = ctypes.windll.user32 if os.name == "nt" else None
 VK_EXTRA = {"plus": 0xBB, "minus": 0xBD, "f4": 0x73, "pause": 0x13}
@@ -174,6 +175,38 @@ def close_tab_named(name: str) -> dict:
         return {"status": "error", "message": f"No open tab matches '{name}'."}
     label = closed[0] if len(closed) == 1 else f"{len(closed)} {name} tabs"
     return _ok(f"Closed {label}.", closed=closed)
+
+
+BLOCKED_SCHEMES = re.compile(r"^\s*(?:javascript|data|vbscript|file|blob)\s*:", re.IGNORECASE)
+MAX_ADDRESS = 500
+
+
+def clean_address(address: str) -> str | None:
+    """Text safe to type into the address bar: one line, short, no script/file schemes. None if not allowed."""
+    text = re.sub(r"\s+", " ", (address or "")).strip().strip("\"'")
+    if not text or len(text) > MAX_ADDRESS or BLOCKED_SCHEMES.match(text):
+        return None
+    return text
+
+
+def type_in_address_bar(address: str, new_tab: bool = False) -> dict:
+    """Type a web address (or search words) into the user's own browser address bar and press Enter.
+    Uses the current tab unless new_tab=True. javascript:/data:/file: addresses are refused."""
+    text = clean_address(address)
+    if not text:
+        return {"status": "error", "message": "That address can't be typed (empty, too long, or a blocked script/file link)."}
+    hwnd = _browser_front()
+    if not hwnd:
+        return _no_browser()
+    before = _title(hwnd)
+    press("ctrl+t" if new_tab else "ctrl+l")
+    time.sleep(0.15)  # Let the address bar take focus and select its text
+    if not new_tab:
+        press("ctrl+a")
+    remote_input("type", text=text)
+    press("enter")
+    after = _wait_title_change(hwnd, before, timeout=1.5)
+    return _ok(f"Going to {text}.", address=text, current=tab_title(after))
 
 
 def list_tabs() -> dict:
