@@ -21,6 +21,7 @@ import numpy as np
 from backend.core.persona import assistant_name, user_title
 
 SAMPLE_RATE = 16000
+CONVERSATION_SECONDS = 30  # After Appu replies, instructions work without saying "Appu" for this long
 FRAME = 480  # 30 ms
 
 def log(message: str) -> None:
@@ -86,7 +87,7 @@ def open_microphone(sd, callback):
     raise RuntimeError("No usable microphone found.")
 
 
-def transcribe(model, audio: np.ndarray, prompt: str | None = "") -> str:
+def transcribe(model, audio: np.ndarray, prompt: str | None = "", hotwords: bool = False) -> str:
     """Transcribe one utterance; drop low-confidence segments (noise, coughs, TV mumble).
 
     prompt="" biases toward the wake word; prompt=None disables the bias (used while Appu is talking,
@@ -96,12 +97,28 @@ def transcribe(model, audio: np.ndarray, prompt: str | None = "") -> str:
         normalize(audio), language="en", beam_size=5,
         initial_prompt=f"Hey {assistant_name()}." if prompt == "" else prompt,
         condition_on_previous_text=False, without_timestamps=True,
+        **({"hotwords": assistant_name()} if hotwords else {}),
     )
     kept = [s.text for s in segments if not (s.no_speech_prob > 0.6 and s.avg_logprob < -1.0)]
     return " ".join(kept).strip()
 
 
-WAKE_VARIANTS = ["appu", "apu", "appoo", "apoo", "appo", "happu", "uppu", "abu", "a poo", "app who", "app you", "up who"]
+WAKE_VARIANTS = ["appu", "apu", "appoo", "apoo", "appo", "happu", "uppu", "abu", "a poo", "app who", "app you", "up who",
+                 "apoo", "aapu", "apple", "hapu", "upu", "oppu", "appuh", "a pu", "ap who", "abbu", "apo"]
+# How Whisper mishears "Appu" when it's spoken fast or quietly. Only trusted when the rest sounds like a command.
+WEAK_WAKE = re.compile(r"^(?:h?[aeou]h?p{1,2}(?:u|oo|o|y|ie|i|a|er)?|hope|happen|oppo|op|up|ah|apart|epic)$")
+GREETING = r"(?:hey|hi|hay|ok|okay|yo|hello|oi|a|the)"
+COMMAND_START = re.compile(
+    r"^(?:please |can you |could you |would you |will you |just |now |and |so |ok |okay |actually |i want you to |"
+    r"i need you to |go ahead and )*"
+    r"(?:open|close|launch|start|stop|play|pause|resume|continue|skip|next|previous|go|switch|change|show|hide|search|"
+    r"find|look|google|turn|set|put|make|take|tell|what|what's|whats|who|when|where|why|how|which|is|are|do|does|"
+    r"remind|add|remove|delete|send|read|check|call|text|message|mute|unmute|volume|brightness|scroll|zoom|refresh|"
+    r"reload|minimi[sz]e|maximi[sz]e|lock|copy|paste|type|write|save|create|list|give|bring|move|jump|full|"
+    r"increase|decrease|lower|raise|louder|quieter|yes|yeah|yep|no|nope|confirm|confirmed|cancel|i confirm|"
+    r"go back|back|forward|enough|shut|quiet|tab|new tab|reopen|restore|navigate|download|upload|explain|summari[sz]e|"
+    r"translate|define|let's|let me|help|i want|i need|i'd like|i wanna|can|could|would|will)\b"
+)
 
 
 # ---------------------------------------------------------------- wake word
@@ -110,21 +127,58 @@ def _normalize(text: str) -> str:
     return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9' ]", " ", text.lower())).strip()
 
 
-def match_wake(transcript: str, name: str | None = None) -> tuple[bool, str]:
-    """Return (woke, command). Wake word must appear in the first few words of the utterance."""
+def is_command_like(text: str) -> bool:
+    """Does this sound like something said TO Appu (an instruction or question), not background chatter?"""
+    heard = _normalize(text)
+    return len(heard.split()) >= 1 and bool(COMMAND_START.match(heard))
+
+
+def find_wake(transcript: str, name: str | None = None) -> tuple[str | None, str]:
+    """Return (strength, command). strength: 'strong' (clearly 'Appu'), 'weak' (probably a mishearing), or None.
+
+    The wake word may come first ("Appu, open YouTube") or last ("open YouTube, Appu").
+    """
     heard = _normalize(transcript)
-    variants = list(WAKE_VARIANTS)
-    if name and _normalize(name) not in variants:
-        variants.insert(0, _normalize(name))
     words = heard.split()
-    head = " ".join(words[:4])
-    for variant in sorted(variants, key=len, reverse=True):
-        match = re.search(rf"\b(?:(?:hey|hi|ok|okay|yo) )?{re.escape(variant)}\b", head)
-        if match:
-            start = len(heard[: match.start()].split()) if match.start() else 0
-            consumed = start + len(match.group(0).split())
-            return True, " ".join(words[consumed:]).strip(" ,.")
-    return False, ""
+    if not words:
+        return None, ""
+    variants = list(dict.fromkeys(([_normalize(name)] if name else []) + WAKE_VARIANTS))
+    alternation = "|".join(re.escape(v) for v in sorted(variants, key=len, reverse=True))
+    strong = re.compile(rf"\b(?:{GREETING} )?(?:{alternation})\b")
+
+    match = strong.search(heard)
+    if match:
+        before = heard[: match.start()].strip(" ,.")
+        after = re.sub(r"^(?:please|now|thanks|thank you)$", "", heard[match.end():].strip(" ,.")).strip()
+        # "Appu, open X" / "hey, Appu open X" -> after; "open X, Appu" -> before; "yes I can, Appu, I confirm" -> after
+        if len(before.split()) <= 1:
+            return "strong", after
+        if not after:
+            return "strong", before
+        # Name in the middle: only a wake if one side is an instruction (not "I told Appu yesterday")
+        if is_command_like(after):
+            return "strong", after
+        if is_command_like(before):
+            return "strong", before
+        return None, ""
+
+    # Weak: a mishearing in the first two words (after an optional greeting), or the very last word
+    index = 1 if words[0] in {"hey", "hi", "hay", "ok", "okay", "yo", "hello", "oi"} and len(words) > 1 else 0
+    if WEAK_WAKE.match(words[index]):
+        command = " ".join(words[index + 1:]).strip(" ,.")
+        if command and is_command_like(command):
+            return "weak", command
+    if len(words) > 2 and WEAK_WAKE.match(words[-1]):
+        command = " ".join(words[:-1]).strip(" ,.")
+        if is_command_like(command):
+            return "weak", command
+    return None, ""
+
+
+def match_wake(transcript: str, name: str | None = None) -> tuple[bool, str]:
+    """Return (woke, command)."""
+    strength, command = find_wake(transcript, name)
+    return strength is not None, command
 
 
 STOP_PATTERN = re.compile(
@@ -475,6 +529,7 @@ class VoiceDaemon:
         self.state = "loading"
         self.muted = False
         self.follow_up_until = 0.0
+        self.conversation_until = 0.0  # After a reply: instructions are accepted without the wake word
         self._follow_up_after_speech = 0.0
         self._speaking = threading.Event()
         self._busy = threading.Event()
@@ -563,6 +618,7 @@ class VoiceDaemon:
                     self._speaking.clear()
                     if self._follow_up_after_speech:
                         self.follow_up_until = time.time() + self._follow_up_after_speech
+                        self.conversation_until = time.time() + CONVERSATION_SECONDS
                         self._follow_up_after_speech = 0
                     if self._busy.is_set():
                         self._set_state("thinking")
@@ -631,8 +687,8 @@ class VoiceDaemon:
                 chunk = barge.feed(frame)
                 if chunk is not None:
                     heard = transcribe(model, chunk, prompt=None)
-                    woke, command = match_wake(heard, assistant_name())
-                    if woke and is_stop_command(command):
+                    strength, command = find_wake(heard, assistant_name())
+                    if strength == "strong" and is_stop_command(command):
                         log(f"barge-in: {heard!r}")
                         self.stop_speaking()
                 continue
@@ -651,13 +707,25 @@ class VoiceDaemon:
                 log(f"no speech recognised (level {level:.4f})")
                 continue
 
-            if in_follow_up:
-                woke, command = match_wake(text, assistant_name())
-                command = command if woke else text
-            else:
-                woke, command = match_wake(text, assistant_name())
-                if not woke:
-                    log(f"ignored (no wake word, level {level:.4f}): {text}")
+            woke, command = match_wake(text, assistant_name())
+            rechecked = None
+            # Second chance: the fast model often mishears "Appu" ("pastor", "assume"). The accurate model,
+            # primed with the name, catches most of those. Skipped for one-word noise ("ugh", "thank you").
+            if not woke and not in_follow_up and self._command_model is not None and len(_normalize(text).split()) >= 2:
+                rechecked = transcribe(self._command_model, utterance, hotwords=True)
+                woke2, command2 = match_wake(rechecked, assistant_name())
+                if woke2:
+                    log(f"wake word found on second listen: {text!r} -> {rechecked!r}")
+                    text, woke, command = rechecked, True, command2
+            in_conversation = time.time() < self.conversation_until
+            if not woke:
+                if in_follow_up:
+                    command = rechecked or text
+                elif in_conversation and is_command_like(rechecked or text):
+                    command = rechecked or text
+                    log(f"follow-up without wake word: {command}")
+                else:
+                    log(f"ignored (no wake word, level {level:.4f}): {rechecked or text}")
                     continue
 
             if woke and len(command) < 3:
@@ -668,13 +736,13 @@ class VoiceDaemon:
                 continue
 
             # Re-transcribe the command with the larger, more accurate model when it's loaded
-            if self._command_model is not None:
-                better = transcribe(self._command_model, utterance)
+            if self._command_model is not None and rechecked is None:
+                better = transcribe(self._command_model, utterance, hotwords=True)
                 if better:
                     woke2, command2 = match_wake(better, assistant_name())
                     if woke2 and len(command2) >= 3:
                         command = command2
-                    elif in_follow_up and not woke:
+                    elif not woke:
                         command = better
                     # Otherwise keep the first pass: the second may have swallowed "Appu" ("who opened ...")
             self.follow_up_until = 0
@@ -728,7 +796,7 @@ class VoiceDaemon:
             # After speaking, keep listening briefly without the wake word so you can reply or confirm
             confirming = report.get("status") == "needs_confirmation"
             if self._commands.empty():
-                self._follow_up_after_speech = 12 if confirming else 6
+                self._follow_up_after_speech = 5 if confirming else 6  # 5 s to say "confirm", no wake word needed
             if confirming:
                 self.say(reply)
                 continue

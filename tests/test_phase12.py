@@ -146,3 +146,29 @@ def test_upgrade_refuses_dirty_repo(monkeypatch):
     result = upgrader.start_self_upgrade("Add a joke-telling skill to Appu")
     assert result["status"] == "error" and "uncommitted" in result["message"]
     assert upgrader.apply_upgrade()["status"] == "error"
+
+
+@pytest.mark.parametrize("heard, command", [
+    ("Search for the Thunderbolts movie Appu.", "search for the thunderbolts movie"),
+    ("Yeah, I confirm Appu.", "yeah i confirm"),
+    ("Open YouTube, Appu please", "open youtube"),
+    ("Hey, Appu open youtube", "open youtube"),
+    ("Yes i can appu i confirm", "i confirm"),
+    ("Hey up, open youtube", "open youtube"),          # misheard name, but clearly an instruction
+    ("Happy, pause the movie", "pause the movie"),
+])
+def test_wake_word_anywhere(heard, command):
+    woke, cmd = match_wake(heard, "Appu")
+    assert woke and cmd == command
+
+
+@pytest.mark.parametrize("heard", ["I was talking to Appu yesterday", "Hope and watch out for me.", "Thanks for watching.",
+                                   "Happy new year everyone", "Up in the sky"])
+def test_chatter_is_not_a_wake(heard):
+    assert match_wake(heard, "Appu")[0] is False
+
+
+def test_command_like():
+    from backend.voice.voice_daemon import is_command_like
+    assert is_command_like("Pause the movie.") and is_command_like("switch to the chrome tab")
+    assert not is_command_like("Thanks for watching.") and not is_command_like("It's been so long now man")

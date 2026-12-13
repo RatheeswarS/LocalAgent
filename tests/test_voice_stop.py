@@ -48,3 +48,15 @@ def test_stop_speaking_drops_queue():
 def test_persona_asks_for_short_spoken_replies():
     prompt = persona_prompt()
     assert "ONE or TWO short sentences" in prompt and "JARVIS" in prompt
+
+
+@pytest.mark.parametrize("tool, args, said, expected", [
+    ("close_app", {"app_name": "spotify"}, "close spotify", "close Spotify"),
+    ("run_laptop_task", {"task": "In the user's open Google Chrome window on Windows, close ONLY the YouTube tab..." * 3},
+     "Appu, can you close my YouTube tab please?", "close your youtube tab"),
+    ("send_email", {"to": "boss@example.com", "subject": "x", "body": "y" * 500}, "email my boss", "send the email to boss@example.com"),
+    ("git_push", {}, "push it", "push the changes to GitHub"),
+])
+def test_confirmation_is_short(tool, args, said, expected):
+    from backend.agents.manager_agent import ManagerAgent
+    assert ManagerAgent.describe_action(tool, args, said) == expected

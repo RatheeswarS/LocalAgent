@@ -4,13 +4,15 @@ Anything not matched exactly (or anything multi-step) returns None and goes to t
 """
 import json
 import re
+import time
 from datetime import datetime
 from urllib.parse import quote_plus
 from urllib.request import Request, urlopen
 
 from backend.core.persona import user_title
-from backend.tools import media_tools
-from backend.tools.system_tools import APPROVED_APPS, get_system_status, open_app, open_url
+from backend.tools import media_tools, tab_tools
+from backend.tools.productivity_tools import read_clipboard, read_quick_notes, save_quick_note
+from backend.tools.system_tools import APPROVED_APPS, CLOSABLE_APPS, get_system_status, open_app, open_url
 
 SITES = {
     "youtube": "https://www.youtube.com", "you tube": "https://www.youtube.com",
@@ -42,6 +44,10 @@ FILLER = re.compile(
     r"just|now|quickly|go ahead and)\s+)+|(?:\s+(?:please|for me|now|right now|quickly|thanks|thank you))+$"
 )
 MULTI_STEP = re.compile(r"\b(and then|then|and also|after that|and save|and tell|and send|and summari[sz]e|and find|and check)\b")
+STEP_SPLIT = re.compile(r"\s*(?:,\s*)?\b(?:and then|then|and also|after that|and)\b\s*")
+ORDINALS = {"first": 1, "second": 2, "third": 3, "fourth": 4, "fifth": 5, "sixth": 6, "seventh": 7, "eighth": 8,
+            "last": 9, "1st": 1, "2nd": 2, "3rd": 3, "4th": 4, "5th": 5, "6th": 6, "7th": 7, "8th": 8}
+TAB = r"(?:tab|tabs)"
 
 
 def _num(text: str) -> float | None:
@@ -68,8 +74,9 @@ def youtube_top_result(query: str) -> tuple[str, str] | None:
 
 
 class FastRouter:
-    def __init__(self, reminders=None, show_screen=None):
+    def __init__(self, reminders=None, show_screen=None, todos=None):
         self.reminders = reminders
+        self.todos = todos
         self.show_screen = show_screen
         self.orb_control = None  # Set by the server once the desktop voice/orb is running
         self.rules = [
@@ -90,12 +97,65 @@ class FastRouter:
              r"(increase|raise|decrease|lower|reduce) (?:the )?volume(?: by (\w+)(?: percent| %)?)?|(louder|quieter|softer)", self._volume),
             (r"(?:set |change )?(?:the )?(?:screen )?brightness to (\w+)(?: percent| %)?", self._brightness_set),
             (r"(?:turn )?(?:the )?(?:screen )?brightness (up|down)|(increase|raise|decrease|lower|reduce|dim) (?:the )?(?:screen )?brightness", self._brightness),
+            # ----- browser tabs (the user's own Chrome/Edge) -----
+            (r"(?:open |start |create )?(?:a )?(?:new|blank|empty) tab|open (?:a|another) tab", lambda m: self._browser("new_tab", "New tab open.")),
+            (r"close (?:this|the|my|current|the current|that|active|the active) tab|close tab|close it|close this page|close the page",
+             lambda m: self._browser("close_tab")),
+            (r"close (?:the |my |all )?(?:the )?(.+?) " + TAB, self._close_named_tab),
+            (r"(?:re-?open|restore|bring back|undo close|undo closing)(?: the)?(?: last| previous)?(?: closed)? tab|"
+             r"open (?:the )?(?:last )?closed tab", lambda m: self._browser("reopen_tab")),
+            (r"(?:go to |switch to |move to |jump to )?(?:the )?next tab|tab right", lambda m: self._browser("next_tab")),
+            (r"(?:go to |switch to |move to |jump to |go back to )?(?:the )?(?:previous|prev|last used) tab|tab left",
+             lambda m: self._browser("previous_tab")),
+            (r"(?:go to |switch to |move to |jump to |open )?(?:the )?(first|second|third|fourth|fifth|sixth|seventh|eighth|last|"
+             r"\d(?:st|nd|rd|th)?) tab|(?:go to |switch to )?tab (?:number )?(\w+)", self._tab_number),
+            (r"(?:switch|go|move|jump|change|take me)(?: back)? to (?:the |my )?(.+?) " + TAB, self._switch_tab),
+            (r"(?:switch|change|swap) to (?:the |my )?(.+)", self._switch_or_open),
+            (r"(?:what|which) tabs? (?:are|do i have) open|(?:list|show)(?: me)?(?: all| my| the)*(?: open)? tabs|how many tabs(?: are open| do i have)?(?: open)?",
+             lambda m: tab_tools.list_tabs()["message"]),
+            (r"(?:what|which) (?:tab|page|site|website) (?:am i on|is this|is open)|what'?s (?:this|the current) (?:tab|page)",
+             lambda m: tab_tools.current_tab()["message"]),
+            (r"(?:reload|refresh)(?: the| this)?(?: page| tab| website| site)?", lambda m: self._browser("reload", "Refreshed.")),
+            (r"hard (?:reload|refresh)(?: the| this)?(?: page)?", lambda m: self._browser("hard_reload", "Refreshed.")),
+            (r"(?:go )?back(?: a| one)? page|go back|previous page|back", lambda m: self._browser("back")),
+            (r"(?:go )?forward(?: a| one)? page|go forward|next page|forward", lambda m: self._browser("forward")),
+            (r"scroll (down|up)(?: a bit| more| a little| please)?|page (down|up)|(?:keep )?scrolling (down|up)", self._scroll),
+            (r"(?:scroll|go|jump|take me) to (?:the )?(top|bottom|end|start)(?: of (?:the |this )?page)?", self._scroll_edge),
+            (r"zoom (in|out)|make (?:it|the text|text|the page|this) (bigger|larger|smaller)|(?:reset|normal) zoom|zoom (?:to )?(?:normal|100(?: percent| %)?|reset)",
+             self._zoom),
+            (r"(?:go |make it |enter |exit |toggle |turn on |turn off )?full ?screen(?: mode)?", lambda m: self._browser("fullscreen", "Done.")),
+            (r"(?:open |start )?(?:a )?new (?:browser |chrome )?window", lambda m: self._browser("new_window", "New window open.")),
+            (r"(?:open |start |go )?(?:an |a )?(?:incognito|private)(?: window| tab| mode)?", lambda m: self._browser("incognito", "Incognito window open.")),
+            (r"(?:open|show)(?: me)?(?: my)?(?: browser| chrome)? history", lambda m: self._browser("history", "Here's your history.")),
+            (r"(?:open|show)(?: me)?(?: my)? (?:browser|chrome) downloads", lambda m: self._browser("downloads", "Here are your downloads.")),
+            (r"bookmark(?: this)?(?: page| tab| site)?|add (?:this )?(?:page |tab )?to bookmarks", lambda m: self._browser("bookmark", "Bookmark dialog's open.")),
+            (r"search youtube for (.+)|youtube search(?: for)? (.+)|search (?:for )?(.+?) on youtube", self._youtube_search),
+            # ----- windows, folders, laptop -----
+            (r"(?:show|go to)(?: the| my)? desktop|minimi[sz]e (?:all|everything)(?: windows)?|hide (?:all )?(?:the )?windows",
+             lambda m: self._window("show_desktop")),
+            (r"(?:switch|change)(?: the)? window|alt tab|next window|go to (?:the )?(?:other|previous) window", lambda m: self._window("switch_window")),
+            (r"(?:show )?(?:all )?(?:open )?windows|task view", lambda m: self._window("task_view")),
+            (r"minimi[sz]e(?: this| the| it)?(?: window| app| browser| chrome)?", lambda m: self._window("minimize")),
+            (r"maximi[sz]e(?: this| the| it)?(?: window| app| browser| chrome)?", lambda m: self._window("maximize")),
+            (r"snap (?:it |this |the window |window )?(?:to the )?(left|right)", lambda m: self._window(f"snap_{m.group(1)}")),
+            (r"(?:open|show|go to)(?: me)?(?: my| the)? (downloads?|documents?|desktop|pictures?|photos|music|videos?)(?: folder)?", self._folder),
+            (r"lock(?: my| the)?(?: laptop| computer| pc| screen| system| it)", self._lock),
+            (r"(?:cpu|ram|memory|disk|storage) (?:usage|status|level)|how much (?:ram|memory|cpu|storage|disk space)(?: is (?:used|left|free))?", self._status),
+            # ----- todos, notes, clipboard, reminders -----
+            (r"add (.+?) to (?:my |the )?(?:todo|to do|to-do|task)s?(?: list)?|(?:new |add (?:a )?)(?:todo|to do|task):? (.+)", self._add_todo),
+            (r"(?:what are|show|list|read)(?: me)? my (?:todos|to dos|to-dos|tasks)|what'?s on my (?:todo|to do|to-do) list|(?:my )?(?:todo|to do) list",
+             self._list_todos),
+            (r"(?:take|make|save|write)(?: a)? note:? (.+)|note (?:down |that )?(.+)", self._note),
+            (r"(?:read|show)(?: me)? my (?:quick )?notes|what are my notes", self._read_notes),
+            (r"what'?s (?:on|in) (?:my |the )?clipboard|read (?:my |the )?clipboard", self._clipboard),
+            (r"(?:what are|show|list)(?: me)? my reminders|any reminders|do i have any reminders", self._list_reminders),
             (r"(pause|resume|stop)(?: the)?(?: music| song| video| playback| media)?|(?:play|continue)(?: the)?(?: music| song| video| media)?",
              self._media_toggle),
             (r"(?:next|skip)(?: the)?(?: song| track| video)?|play (?:the )?next(?: song| track| video)?|skip this(?: song| track| video)?", lambda m: self._media("next")),
             (r"(?:previous|last)(?: song| track| video)|play (?:the )?previous(?: song| track| video)?|go back a (?:song|track)", lambda m: self._media("previous")),
             (r"(?:open youtube and |go to youtube and |on youtube )?play (.+?)(?: on youtube| in youtube| from youtube| on you tube)?", self._play),
             (r"(?:open|launch|start|go to|show me|bring up)\s+(.+)", self._open),
+            (r"close (?:the |my )?(.+)", self._close_site),
             (r"(?:google|search(?: google)?(?: for)?|look up|search the web for)\s+(.+)", self._search),
             (r"(?:set |start )?(?:a )?timer (?:for )?(\w+(?: \w+)?) (second|minute|hour)s?|(\w+) (second|minute|hour) timer", self._timer),
             (r"remind me in (\w+) (minute|hour)s? to (.+)|remind me to (.+) in (\w+) (minute|hour)s?", self._remind),
@@ -109,21 +169,169 @@ class FastRouter:
         while previous != cleaned:  # Strip polite filler at both ends, repeatedly
             previous = cleaned
             cleaned = FILLER.sub("", cleaned).strip()
-        if not cleaned or len(cleaned) > 80 or MULTI_STEP.search(cleaned):
+        if not cleaned or len(cleaned) > 160:
             return None
+        if not MULTI_STEP.search(cleaned) and len(cleaned) <= 80:
+            reply = self._run_one(cleaned)
+            if reply:
+                return reply
+        # "close this tab and open gmail": run locally only if EVERY step is an instant command
+        steps = [step for step in STEP_SPLIT.split(cleaned) if step]
+        if len(steps) < 2 or not all(self._match(step) for step in steps):
+            return None
+        replies = []
+        for step in steps:
+            reply = self._run_one(step)
+            if not reply:
+                return " ".join(replies) or None  # Stop at the first failed step (Manager can't redo half a job)
+            replies.append(reply)
+            time.sleep(0.25)  # Let the browser/window settle before the next shortcut
+        return " ".join(replies)
+
+    def _match(self, cleaned: str):
         for pattern, handler in self.rules:
             match = re.fullmatch(pattern, cleaned)
             if match:
-                try:
-                    reply = handler(match)
-                except Exception as error:  # Fall back to the full Manager if a quick action fails
-                    print(f"[FastRouter] {pattern[:30]}... failed: {error}")
-                    return None
-                if reply:
-                    print(f"[FastRouter] handled instantly: {cleaned}")
-                    return reply
-                return None
+                return handler, match, pattern
         return None
+
+    def _run_one(self, cleaned: str) -> str | None:
+        found = self._match(cleaned)
+        if not found:
+            return None
+        handler, match, pattern = found
+        try:
+            reply = handler(match)
+        except Exception as error:  # Fall back to the full Manager if a quick action fails
+            print(f"[FastRouter] {pattern[:30]}... failed: {error}")
+            return None
+        if reply:
+            print(f"[FastRouter] handled instantly: {cleaned}")
+        return reply or None
+
+    # ------------------------------------------------------------ handlers: browser & windows
+    @staticmethod
+    def _say(result: dict, success: str | None = None) -> str | None:
+        """Tool result -> spoken reply. Browser-not-open errors are worth saying; other errors go to the Manager."""
+        if result["status"] == "success":
+            return success or result["message"]
+        return result["message"] if "No Chrome" in result["message"] or "No open tab" in result["message"] else None
+
+    def _browser(self, action: str, success: str | None = None):
+        return self._say(tab_tools.browser_shortcut(action), success)
+
+    def _close_named_tab(self, m):
+        name = re.sub(r"^(?:the|my|all|all the)\s+", "", m.group(1)).strip()
+        if name in {"this", "current", "that", "active", "other", "these"}:
+            return None
+        return self._say(tab_tools.close_tab_named(SITE_NAMES.get(name, name)))
+
+    def _switch_tab(self, m):
+        name = re.sub(r"^(?:the|my)\s+", "", m.group(1)).strip()
+        return self._say(tab_tools.switch_to_tab(SITE_NAMES.get(name, name)))
+
+    def _switch_or_open(self, m):
+        """'switch to youtube': go to the open tab, or open the site if it isn't open yet."""
+        name = re.sub(r"\s+(?:website|site|tab|page|app)$", "", m.group(1).strip())
+        result = tab_tools.switch_to_tab(SITE_NAMES.get(name, name))
+        if result["status"] == "success":
+            return result["message"]
+        if name in SITES:
+            open_url(SITES[name])
+            return f"Opening {SITE_NAMES.get(name, name.title())}."
+        return None
+
+    def _tab_number(self, m):
+        word = m.group(1) or m.group(2)
+        number = ORDINALS.get(word) or _num(re.sub(r"(st|nd|rd|th)$", "", word))
+        if not number:
+            return None
+        return self._say(tab_tools.go_to_tab_number(int(number)))
+
+    def _scroll(self, m):
+        direction = next(g for g in m.groups() if g)
+        return self._browser("scroll_down" if direction == "down" else "scroll_up", "Scrolled.")
+
+    def _scroll_edge(self, m):
+        return self._browser("top" if m.group(1) in {"top", "start"} else "bottom", "Done.")
+
+    def _zoom(self, m):
+        words = " ".join(g for g in m.groups() if g)
+        if words in {"in", "bigger", "larger"}:
+            return self._browser("zoom_in", "Zoomed in.")
+        if words in {"out", "smaller"}:
+            return self._browser("zoom_out", "Zoomed out.")
+        return self._browser("zoom_reset", "Zoom reset.")
+
+    def _youtube_search(self, m):
+        query = next(g for g in m.groups() if g).strip()
+        open_url(f"https://www.youtube.com/results?search_query={quote_plus(query)}")
+        return f"Here's YouTube for {query}."
+
+    @staticmethod
+    def _window(action: str):
+        result = tab_tools.window_action(action)
+        return "Done." if result["status"] == "success" else None
+
+    @staticmethod
+    def _folder(m):
+        result = tab_tools.open_folder(m.group(1))
+        return result["message"] if result["status"] == "success" else None
+
+    @staticmethod
+    def _lock(_m):
+        result = media_tools.lock_screen()
+        return "Locking up." if result["status"] == "success" else None
+
+    # ------------------------------------------------------------ handlers: productivity
+    def _add_todo(self, m):
+        task = (m.group(1) or m.group(2) or "").strip()
+        if not self.todos or not task:
+            return None
+        result = self.todos.add_todo(task)
+        return f"Added to your list: {task}." if result["status"] == "success" else None
+
+    def _list_todos(self, _m):
+        if not self.todos:
+            return None
+        items = self.todos.list_todos()["todos"]
+        if not items:
+            return "Your todo list is clear."
+        names = "; ".join(item["task"] for item in items[:5])
+        more = f", plus {len(items) - 5} more" if len(items) > 5 else ""
+        return f"You've got {len(items)} on your list: {names}{more}."
+
+    @staticmethod
+    def _note(m):
+        text = (m.group(1) or m.group(2) or "").strip()
+        if len(text) < 3:
+            return None
+        return "Noted." if save_quick_note(text)["status"] == "success" else None
+
+    @staticmethod
+    def _read_notes(_m):
+        result = read_quick_notes(5)
+        if result["status"] != "success":
+            return None
+        notes = [re.sub(r"^- \[[^\]]*\]\s*", "", str(n)) for n in result.get("notes", [])]
+        return f"Your latest notes: {'; '.join(notes)}." if notes else "You don't have any notes yet."
+
+    @staticmethod
+    def _clipboard(_m):
+        result = read_clipboard()
+        if result["status"] != "success":
+            return None
+        text = (result.get("text") or "").strip()
+        return f"Your clipboard says: {text[:300]}" if text else "Your clipboard is empty."
+
+    def _list_reminders(self, _m):
+        if not self.reminders:
+            return None
+        items = self.reminders.list_reminders().get("reminders", [])
+        if not items:
+            return "No reminders set."
+        names = "; ".join(str(item.get("message", "")) for item in items[:5])
+        return f"You have {len(items)} reminder{'s' if len(items) != 1 else ''}: {names}."
 
     # ------------------------------------------------------------ handlers
     def _share_screen(self, _m):
@@ -245,6 +453,7 @@ class FastRouter:
     def _open(m):
         target = m.group(1).strip()
         target = re.sub(r"^(?:the|my)\s+", "", target)
+        target = re.sub(r"\s+(?:in (?:a )?new tab|in another tab)$", "", target)
         target = re.sub(r"\s+(?:website|site|app|application|page|in chrome|on chrome|in the browser)$", "", target).strip()
         if target in SITES:
             open_url(SITES[target])
@@ -257,6 +466,15 @@ class FastRouter:
             open_url(f"https://{target}")
             return f"Opening {target}."
         return None
+
+    def _close_site(self, m):
+        """'close youtube' -> close that tab. Real apps ('close spotify') need confirmation: leave to the Manager."""
+        name = re.sub(r"\s+(?:website|site)$", "", m.group(1).strip())
+        if name.replace(" ", "") in CLOSABLE_APPS or name in {"window", "this window", "the window", "browser", "chrome", "edge"}:
+            return None
+        if name not in SITES and not re.fullmatch(r"[a-z0-9-]+(\.[a-z0-9-]+)*\.[a-z]{2,}", name):
+            return None
+        return self._say(tab_tools.close_tab_named(SITE_NAMES.get(name, name)))
 
     @staticmethod
     def _search(m):

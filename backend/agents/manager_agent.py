@@ -15,7 +15,7 @@ BUILTIN_AGENTS = {
     "unsupported": "Use ONLY when no agent (including operator_agent) can reasonably do it, e.g. making purchases or messaging apps without an agent.",
 }
 
-YES_PATTERN = re.compile(r"^\s*(yes|y|yeah|yep|confirm(ed)?|do it|go ahead|proceed|ok(ay)?|sure|affirmative|approved?)\b", re.I)
+YES_PATTERN = re.compile(r"^\s*(yes|y|yeah|yep|yup|confirm(ed)?|i confirm|i do|do it|go ahead|proceed|ok(ay)?|sure|affirmative|approved?)\b", re.I)
 NO_PATTERN = re.compile(r"^\s*(no|n|nope|cancel|stop|abort|don'?t|never ?mind|negative|deny)\b", re.I)
 CONFIRMATION_TTL_SECONDS = 120
 MAX_TURN_CHARS = 500
@@ -133,9 +133,32 @@ RULES:
     # ---------- confirmation gate ----------
 
     @staticmethod
-    def describe_action(tool: str, arguments: dict) -> str:
-        args = ", ".join(f"{k}={v!r}" for k, v in arguments.items()) or "no arguments"
-        return f"{tool} ({args})"
+    def describe_action(tool: str, arguments: dict, user_request: str = "") -> str:
+        """A few spoken words for the confirmation question, e.g. 'close Spotify'. Never the full tool call."""
+        def short(value, limit=60):
+            text = re.sub(r"\s+", " ", str(value or "")).strip()
+            return text if len(text) <= limit else text[:limit].rsplit(" ", 1)[0] + "..."
+
+        request = re.sub(r"^\W+|\W+$", "", user_request or "").lower()
+        request = re.sub(r"^(?:(?:hey|ok|okay|so|appu|please|kindly|can you|could you|would you|will you|"
+                         r"i want you to|i need you to|just|go ahead and)[ ,]+)+", "", request)
+        request = re.sub(r"\s+(?:please|for me|now|right now)$", "", request)
+        swaps = {"my": "your", "me": "you", "i": "you", "mine": "yours", "myself": "yourself"}
+        request = short(" ".join(swaps.get(word, word) for word in request.split()), 70)
+        described = {
+            "close_app": lambda a: f"close {str(a.get('app_name', 'that app')).title()}",
+            "send_email": lambda a: f"send the email to {short(a.get('to'), 40)}",
+            "lock_screen": lambda a: "lock the laptop",
+            "start_focus_session": lambda a: f"start a {a.get('minutes', 25)}-minute focus session and close distracting apps",
+            "write_file": lambda a: f"overwrite {short(a.get('file_path'), 40)}",
+            "apply_upgrade": lambda a: "install the upgrade and restart",
+            "git_commit": lambda a: f"commit the changes as \"{short(a.get('message'), 50)}\"",
+            "git_push": lambda a: "push the changes to GitHub",
+            "run_laptop_task": lambda a: request or short(a.get("task")),
+        }
+        if tool in described:
+            return described[tool](arguments)
+        return request or tool.replace("_", " ")
 
     def _handle_pending(self, user_request: str, emit) -> dict | None:
         """If a risky action is waiting, treat this message as yes/no. Returns a report or None."""
@@ -157,7 +180,7 @@ RULES:
                 {"id": 1, "agent": pending["agent"], "status": "completed" if ok else "failed", "output": answer}
             ])
         if NO_PATTERN.match(user_request):
-            answer = f"Understood, {user_title()}. I've cancelled that: {pending['description']}."
+            answer = f"Cancelled, {user_title()}."
             return self._finish(user_request, answer, goal="Cancelled action", subtasks=[])
         return None  # Anything else: drop the pending action and handle normally
 
@@ -310,7 +333,7 @@ RULES:
                     break
 
             if confirmation:
-                description = self.describe_action(confirmation.tool, confirmation.arguments)
+                description = self.describe_action(confirmation.tool, confirmation.arguments, user_request)
                 self.pending = {
                     "registry": confirmation.registry,
                     "tool": confirmation.tool,
@@ -322,10 +345,7 @@ RULES:
                 for remaining in subtasks:
                     if remaining["status"] == "pending":
                         remaining["status"] = "skipped"
-                answer = (
-                    f"Before I proceed, {user_title()}, I need your confirmation to run: {description}. "
-                    "Say 'confirm' to go ahead or 'cancel' to stop."
-                )
+                answer = f"Shall I {description}, {user_title()}? Say confirm."
                 notify({"type": "confirm", "message": answer})
                 return self._finish(user_request, answer, plan.get("goal"), subtasks, skill_name if skill_text else None,
                                     status="needs_confirmation")

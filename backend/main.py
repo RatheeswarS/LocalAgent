@@ -167,7 +167,7 @@ def build_appu(reminders: ReminderStore | None = None, todos: TodoStore | None =
                      ProductivityAgent, DeveloperAgent, OperatorAgent]
     agents = {cls.name: cls(brain=brain, registry=registries[cls.name]) for cls in agent_classes}
     return ManagerAgent(brain=brain, agents=agents, memory=MemoryStore(), skills=SkillLoader(),
-                        fast_router=FastRouter(reminders=reminders, show_screen=show_screen))
+                        fast_router=FastRouter(reminders=reminders, show_screen=show_screen, todos=todos))
 
 
 def main():
