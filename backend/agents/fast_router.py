@@ -189,6 +189,7 @@ class FastRouter:
 
     # ------------------------------------------------------------ entry point
     def try_handle(self, text: str) -> str | None:
+        self.started_claude_code = False  # Set when an instant command hands work to Claude Code (self-upgrade)
         self._raw = re.sub(r"\s+", " ", text or "")
         cleaned = re.sub(r"[?!,]+|\.(?=\s|$)", " ", (text or "").lower()).strip()  # keep dots inside "github.com"
         cleaned = re.sub(r"\s+", " ", cleaned)
@@ -349,7 +350,9 @@ class FastRouter:
     def _start_upgrade(self, m):
         if not self.upgrader:
             return None
-        return self.upgrader.start_self_upgrade(m.string)["message"]  # Full sentence: the builder needs the context
+        result = self.upgrader.start_self_upgrade(m.string)  # Full sentence: the builder needs the context
+        self.started_claude_code = result.get("status") == "success"
+        return result["message"]
 
     def _apply_upgrade(self, m):
         if not self.upgrader:

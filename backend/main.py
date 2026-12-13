@@ -25,6 +25,7 @@ from backend.tools.chrome_tabs import close_chrome_tab, close_other_chrome_tabs,
 from backend.tools.tab_tools import browser_shortcut, type_in_address_bar
 from backend.tools.dev_tools import SelfUpgrader, git_commit, git_push, git_status, run_laptop_task
 from backend.tools.file_tools import list_files, read_file, write_file
+from backend.core.command_history import CommandHistory, CountingBrain
 from backend.tools.user_files import edit_user_file, find_user_files, list_user_folder, read_user_file, write_user_file
 from backend.tools.productivity_tools import (
     FocusTools,
@@ -180,12 +181,13 @@ def build_appu(reminders: ReminderStore | None = None, todos: TodoStore | None =
     reminders = reminders or ReminderStore()
     upgrader = SelfUpgrader(notify=notify)
     registries = build_registries(reminders, todos, upgrader=upgrader)
-    brain = brain or ClaudeCLIProvider()
+    brain = CountingBrain(brain or ClaudeCLIProvider())
     agent_classes = [FileAgent, SystemAgent, WebAgent, BrowserAgent, EmailAgent, SchedulerAgent, MediaAgent,
                      ProductivityAgent, DeveloperAgent, OperatorAgent]
     agents = {cls.name: cls(brain=brain, registry=registries[cls.name]) for cls in agent_classes}
     return ManagerAgent(brain=brain, agents=agents, memory=MemoryStore(), skills=SkillLoader(),
-                        fast_router=FastRouter(reminders=reminders, show_screen=show_screen, todos=todos, upgrader=upgrader))
+                        fast_router=FastRouter(reminders=reminders, show_screen=show_screen, todos=todos, upgrader=upgrader),
+                        history=CommandHistory())
 
 
 def main():

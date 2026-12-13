@@ -183,6 +183,27 @@
     #activity-feed { max-height: 220px; overflow-y: auto; }
     #activity-feed .row { color: var(--muted); font-size: 0.76rem; }
     #activity-feed .row.warn { color: var(--amber); }
+    /* ---------- Recent commands: instant vs Claude brain ---------- */
+    .cmd-summary { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 8px; }
+    .cmd-summary .pill { font-size: 0.68rem; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--line); color: var(--muted); }
+    .cmd-summary .pill b { color: var(--text); }
+    .cmd-filter { display: flex; gap: 4px; margin-bottom: 8px; }
+    .cmd-filter button { flex: 1; font-size: 0.66rem; letter-spacing: 1px; text-transform: uppercase; padding: 4px 0; border-radius: 6px;
+      border: 1px solid var(--line); background: transparent; color: var(--muted); cursor: pointer; }
+    .cmd-filter button.active { color: var(--cyan); border-color: var(--cyan); }
+    #command-list { max-height: 300px; overflow-y: auto; gap: 8px; }
+    .cmd-row { display: flex; flex-direction: column; gap: 2px; padding: 6px 8px; border-radius: 8px; background: rgba(8, 18, 34, 0.6);
+      border-left: 3px solid var(--line); }
+    .cmd-row.instant { border-left-color: var(--green); }
+    .cmd-row.claude { border-left-color: #b48cff; }
+    .cmd-row.local { border-left-color: var(--cyan-dim); }
+    .cmd-row .cmd-text { color: var(--text); font-size: 0.8rem; word-break: break-word; }
+    .cmd-row .cmd-meta { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; font-size: 0.66rem; color: var(--muted); }
+    .cmd-row .tag { padding: 0 6px; border-radius: 999px; font-weight: 700; letter-spacing: 0.5px; }
+    .tag.instant { color: var(--green); border: 1px solid var(--green); }
+    .tag.claude { color: #b48cff; border: 1px solid #b48cff; }
+    .tag.local { color: var(--cyan); border: 1px solid var(--cyan-dim); }
+    .tag.fail { color: var(--red); border: 1px solid var(--red); }
     .quick-actions { display: flex; flex-wrap: wrap; gap: 6px; }
     .chip {
       padding: 6px 10px;
@@ -420,6 +441,17 @@
       </section>
 
       <section class="hud-card">
+        <h3>Recent commands</h3>
+        <div id="cmd-summary" class="cmd-summary"></div>
+        <div class="cmd-filter" role="group" aria-label="Filter commands">
+          <button type="button" class="active" data-filter="all">All</button>
+          <button type="button" data-filter="instant">No Claude</button>
+          <button type="button" data-filter="claude">Claude</button>
+        </div>
+        <div id="command-list" class="list"><div class="empty">No commands yet.</div></div>
+      </section>
+
+      <section class="hud-card">
         <h3>Activity log</h3>
         <div id="activity-feed" class="list"><div class="empty">Quiet so far.</div></div>
       </section>
@@ -602,12 +634,14 @@
       window.speechSynthesis.onvoiceschanged = pickVoice;
     }
 
+    let speechToken = 0;
     function stopSpeaking() {
+      speechToken++;  // Any reply that is cut off must not resume the wake word afterwards
       if ("speechSynthesis" in window) window.speechSynthesis.cancel();
     }
 
     function speak(text, force = false) {
-      if ((!voiceRepliesEnabled && !force) || !("speechSynthesis" in window) || !text) return;
+      if ((!voiceRepliesEnabled && !force) || !("speechSynthesis" in window) || !text) return false;
       stopSpeaking();
       const cleanText = text
         .replace(/```[\s\S]*?```/g, "code block omitted.")
@@ -615,14 +649,21 @@
         .replace(/[*_`#>|]/g, "")
         .replace(/\s+/g, " ")
         .trim();
-      if (!cleanText) return;
+      if (!cleanText) return false;
+      const token = ++speechToken;
       const utterance = new SpeechSynthesisUtterance(cleanText.slice(0, 700));
       if (chosenVoice) utterance.voice = chosenVoice;
       utterance.rate = 1.02;
       utterance.pitch = 0.95;
       utterance.onstart = () => { pauseWake(); setCoreState("speaking"); };
-      utterance.onend = utterance.onerror = () => { if (!busy) setCoreState("idle"); resumeWake(); };
+      utterance.onend = utterance.onerror = () => {
+        if (token !== speechToken) return;  // A newer reply replaced this one
+        if (!busy) setCoreState("idle");
+        resumeWake();
+      };
+      pauseWake();  // Before speaking, so the wake word never hears Appu's own voice
       window.speechSynthesis.speak(utterance);
+      return true;
     }
 
     function updateVoiceToggle() {
@@ -642,8 +683,26 @@
 
     /* ---------- Speech recognition: push-to-talk + wake word ---------- */
     const SpeechRecognitionAPI = window.SpeechRecognition || window.webkitSpeechRecognition;
-    let pttRecognition = null, pttListening = false, pttTranscript = "";
+    let pttRecognition = null, pttListening = false, pttStarting = false, pttTranscript = "", pttError = "";
     let wakeRecognition = null, wakeEnabled = false, wakeRunning = false, wakePaused = false;
+    let wakeStopped = null;  // Resolves when the wake recognizer has fully released the mic
+    let wakeFailures = 0;
+
+    const MIC_ERRORS = {
+      "not-allowed": "Mic blocked. Allow microphone permission for this site.",
+      "service-not-allowed": "Mic blocked. Allow microphone permission for this site.",
+      "no-speech": "Didn't catch that. Tap Mic and try again.",
+      "audio-capture": "No microphone found. Check that a mic is connected and not used by another app.",
+      "network": "Voice recognition needs internet (Chrome sends speech to Google). Check your connection.",
+      "language-not-supported": "Your browser can't recognise this language.",
+    };
+
+    // Android Chrome repeats earlier words in each result ("open", "open youtube"); desktop splits them.
+    function joinResults(results) {
+      const parts = Array.from(results).map((r) => r[0].transcript.trim()).filter(Boolean);
+      const cumulative = parts.every((part, i) => i === 0 || part.toLowerCase().startsWith(parts[i - 1].toLowerCase()));
+      return (cumulative ? parts[parts.length - 1] || "" : parts.join(" ")).trim();
+    }
     let awaitingCommandUntil = 0;
 
     function micUnavailableReason() {
@@ -660,23 +719,26 @@
       pttRecognition.lang = navigator.language || "en-US";
 
       pttRecognition.onstart = () => {
+        pttStarting = false;
         pttListening = true;
         pttTranscript = "";
+        pttError = "";
         micBtn.classList.add("listening");
         micBtn.textContent = "Stop";
         setCoreState("listening");
         setVoiceStatus("Listening...");
       };
       pttRecognition.onresult = (event) => {
-        pttTranscript = Array.from(event.results).map((r) => r[0].transcript).join("").trim();
+        pttTranscript = joinResults(event.results);
         msgInput.value = pttTranscript;
       };
       pttRecognition.onerror = (event) => {
-        if (event.error === "not-allowed" || event.error === "service-not-allowed") setVoiceStatus("Mic blocked. Allow microphone permission for this site.");
-        else if (event.error === "no-speech") setVoiceStatus("Didn't catch that. Tap Mic and try again.");
-        else setVoiceStatus(`Voice error: ${event.error}`);
+        if (event.error === "aborted") return;  // We stopped it ourselves
+        pttError = MIC_ERRORS[event.error] || `Voice error: ${event.error}`;
+        setVoiceStatus(pttError);
       };
       pttRecognition.onend = () => {
+        pttStarting = false;
         pttListening = false;
         micBtn.classList.remove("listening");
         micBtn.textContent = "Mic";
@@ -684,17 +746,28 @@
         const spoken = pttTranscript.trim();
         pttTranscript = "";
         if (spoken) { setVoiceStatus(""); sendChatMessage(spoken); }
+        else if (!pttError) setVoiceStatus("");  // Don't leave "Listening..." on screen
         resumeWake();
       };
     }
 
-    function startPushToTalk() {
+    async function startPushToTalk() {
       const reason = micUnavailableReason();
       if (reason) return setVoiceStatus(reason);
+      if (pttListening) return pttRecognition.stop();  // Second tap: finish now
+      if (pttStarting) return;                          // Already opening the mic
+      if (busy) return setVoiceStatus("Still working on the previous request...");
       stopSpeaking();
-      if (pttListening) return pttRecognition.stop();
-      pauseWake();
-      try { pttRecognition.start(); } catch { setVoiceStatus("Could not start the microphone. Try again."); }
+      pttStarting = true;
+      setVoiceStatus("Opening the mic...");
+      await pauseWake();  // Only one recogniser can hold the mic: wait for the wake word to let go
+      try {
+        pttRecognition.start();
+      } catch {
+        pttStarting = false;
+        setVoiceStatus("Could not start the microphone. Try again.");
+        resumeWake();
+      }
     }
 
     micBtn.addEventListener("click", startPushToTalk);
@@ -754,6 +827,7 @@
       wakeRecognition.lang = navigator.language || "en-US";
 
       wakeRecognition.onstart = () => { wakeRunning = true; };
+      wakeRecognition.onaudiostart = () => { wakeFailures = 0; };
       wakeRecognition.onresult = (event) => {
         for (let i = event.resultIndex; i < event.results.length; i++) {
           if (!event.results[i].isFinal) continue;
@@ -781,30 +855,46 @@
         }
       };
       wakeRecognition.onerror = (event) => {
-        if (event.error === "not-allowed" || event.error === "service-not-allowed") {
+        if (event.error === "not-allowed" || event.error === "service-not-allowed" || event.error === "audio-capture") {
           wakeEnabled = false;
           updateWakeToggle();
-          setVoiceStatus("Mic blocked. Allow microphone permission to use the wake word.");
+          setVoiceStatus(event.error === "audio-capture" ? MIC_ERRORS["audio-capture"] : "Mic blocked. Allow microphone permission to use the wake word.");
+        } else if (event.error === "network") {
+          wakeFailures++;
+          if (wakeFailures >= 5) {
+            wakeEnabled = false;
+            updateWakeToggle();
+            setVoiceStatus("Wake word stopped: " + MIC_ERRORS.network);
+          }
         }
       };
       wakeRecognition.onend = () => {
         wakeRunning = false;
-        // Browsers stop continuous recognition periodically; restart while enabled
-        if (wakeEnabled && !wakePaused) setTimeout(startWake, 300);
+        if (wakeStopped) { wakeStopped.resolve(); wakeStopped = null; }
+        // Browsers stop continuous recognition periodically; restart while enabled (slower after errors)
+        if (wakeEnabled && !wakePaused) setTimeout(startWake, Math.min(300 * 2 ** wakeFailures, 10000));
       };
     }
 
     function startWake() {
-      if (!wakeEnabled || wakePaused || wakeRunning || pttListening) return;
+      if (!wakeEnabled || wakePaused || wakeRunning || pttListening || pttStarting) return;
       try { wakeRecognition.start(); } catch { /* already started */ }
     }
     function pauseWake() {
       wakePaused = true;
-      if (wakeRunning) { try { wakeRecognition.stop(); } catch { /* ignore */ } }
+      if (!wakeRunning) return Promise.resolve();
+      if (!wakeStopped) {
+        let resolve;
+        const promise = new Promise((r) => { resolve = r; });
+        wakeStopped = { promise, resolve };
+        try { wakeRecognition.abort(); } catch { wakeStopped.resolve(); wakeStopped = null; return Promise.resolve(); }
+      }
+      // Don't wait forever if the browser never fires onend
+      return Promise.race([wakeStopped.promise, new Promise((r) => setTimeout(r, 1000))]);
     }
     function resumeWake() {
       wakePaused = false;
-      if (wakeEnabled && !busy && !pttListening && !window.speechSynthesis?.speaking) setTimeout(startWake, 400);
+      if (wakeEnabled && !busy && !pttListening && !pttStarting && !window.speechSynthesis?.speaking) setTimeout(startWake, 400);
     }
     function updateWakeToggle() {
       wakeToggle.classList.toggle("active", wakeEnabled);
@@ -1134,6 +1224,7 @@
       bubble.appendChild(progress);
       const liveLine = addProgressLine(progress, "▸ Connecting...", "live");
       let finalData = null;
+      let replySpoken = false;
 
       try {
         const response = await fetch("/chat/stream", {
@@ -1167,7 +1258,7 @@
         renderFinal(bubble, finalData);
         logActivity(finalData.status === "needs_confirmation" ? "Awaiting your confirmation" : "Task complete", finalData.status === "needs_confirmation");
         if (finalData.status !== "needs_confirmation") setCoreState("idle");
-        speak(finalData.reply);
+        replySpoken = speak(finalData.reply);
       } catch (error) {
         bubble.textContent = `I couldn't reach the server (${error.message}). Is it running?`;
         setCoreState("idle");
@@ -1176,9 +1267,10 @@
         busy = false;
         sendBtn.disabled = false;
         if (SpeechRecognitionAPI) micBtn.disabled = false;
-        if (!window.speechSynthesis?.speaking) resumeWake();
+        if (!replySpoken) resumeWake();  // Otherwise the reply's onend resumes it
         msgInput.focus();
         refreshStatus();
+        refreshHistory();
       }
     }
 
@@ -1301,6 +1393,88 @@
       } catch { /* server offline; status poll will show it */ }
     }
 
+    /* ---------- Recent commands: what ran instantly vs. what needed the Claude brain ---------- */
+    let commandFilter = "all", lastHistory = [];
+    function routeOf(item) { return item.used_claude ? "claude" : item.route === "instant" ? "instant" : "local"; }
+    function routeLabel(item) {
+      if (item.claude_code) return "Claude Code";
+      if (item.used_claude) return `Claude brain ×${item.brain_calls}`;
+      if (item.route === "instant") return "Instant · no Claude";
+      if (item.route === "confirmation") return "Confirmation · no Claude";
+      return "Local · no Claude";
+    }
+    function renderCommands() {
+      const list = $("command-list");
+      list.replaceChildren();
+      const items = lastHistory.filter((item) => commandFilter === "all" || (commandFilter === "claude" ? item.used_claude : !item.used_claude));
+      if (!items.length) {
+        const empty = document.createElement("div");
+        empty.className = "empty";
+        empty.textContent = lastHistory.length ? "Nothing in this filter yet." : "No commands yet.";
+        return list.appendChild(empty);
+      }
+      for (const item of items) {
+        const route = routeOf(item);
+        const row = document.createElement("div");
+        row.className = `cmd-row ${route}`;
+        row.title = item.reply || "";
+        const text = document.createElement("div");
+        text.className = "cmd-text";
+        text.textContent = item.command;
+        const meta = document.createElement("div");
+        meta.className = "cmd-meta";
+        const tag = document.createElement("span");
+        tag.className = `tag ${route}`;
+        tag.textContent = routeLabel(item);
+        const when = document.createElement("span");
+        when.textContent = new Date(item.time).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+        const how = document.createElement("span");
+        how.textContent = `${item.source === "voice" ? "🎙 voice" : "⌨ chat"} · ${item.seconds}s`;
+        meta.append(tag, when, how);
+        if (item.agents && item.agents.length) {
+          const agents = document.createElement("span");
+          agents.textContent = item.agents.map((a) => a.replace("_agent", "")).join(", ");
+          meta.appendChild(agents);
+        }
+        if (item.status === "error") {
+          const fail = document.createElement("span");
+          fail.className = "tag fail";
+          fail.textContent = "failed";
+          meta.appendChild(fail);
+        }
+        row.append(text, meta);
+        list.appendChild(row);
+      }
+    }
+    async function refreshHistory() {
+      const pin = getPin();
+      if (!pin) return;
+      try {
+        const res = await fetch("/history?limit=20", { headers: { "X-Appu-Pin": pin } });
+        if (!res.ok) return;
+        const data = await res.json();
+        lastHistory = data.items || [];
+        const s = data.summary || {};
+        const summary = $("cmd-summary");
+        summary.replaceChildren();
+        [["Total", s.total], ["No Claude", (s.instant || 0) + (s.local || 0)], ["Claude", s.claude]].forEach(([label, value]) => {
+          const pill = document.createElement("span");
+          pill.className = "pill";
+          pill.append(`${label} `);
+          const b = document.createElement("b");
+          b.textContent = value ?? 0;
+          pill.appendChild(b);
+          summary.appendChild(pill);
+        });
+        renderCommands();
+      } catch { /* offline: keep the last list */ }
+    }
+    document.querySelectorAll(".cmd-filter button").forEach((button) => button.addEventListener("click", () => {
+      commandFilter = button.dataset.filter;
+      document.querySelectorAll(".cmd-filter button").forEach((b) => b.classList.toggle("active", b === button));
+      renderCommands();
+    }));
+
     function startPolling() {
       pollTimers.forEach(clearInterval);
       refreshStatus().then(() => {
@@ -1308,7 +1482,8 @@
         const greeting = hour < 12 ? "Good morning" : hour < 18 ? "Good afternoon" : "Good evening";
         $("welcome-msg").textContent = `${greeting}, ${userTitle}. ${assistantName} online and at your service. Type, tap Mic, or turn on Wake to talk hands-free.`;
       });
-      pollTimers = [setInterval(refreshStatus, 10000), setInterval(pollNotifications, 6000)];
+      refreshHistory();
+      pollTimers = [setInterval(refreshStatus, 10000), setInterval(pollNotifications, 6000), setInterval(refreshHistory, 8000)];
     }
 
     /* ---------- Files ---------- */

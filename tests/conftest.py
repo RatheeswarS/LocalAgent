@@ -3,6 +3,7 @@ from pathlib import Path
 
 import pytest
 
+from backend.core import command_history
 from backend.tools import dev_tools
 
 MUTATING = {"worktree", "branch", "merge", "rebase", "commit", "add", "checkout", "reset", "push", "stash"}
@@ -23,3 +24,4 @@ def no_real_upgrades(tmp_path, monkeypatch):
     monkeypatch.setattr(dev_tools, "_run_claude", lambda *a, **k: {"ok": False, "text": "disabled in tests"})
     monkeypatch.setattr(dev_tools, "JOB_FILE", tmp_path / "upgrade_job.json")
     monkeypatch.setattr(dev_tools, "WORKTREE_DIR", tmp_path / "upgrade-worktree")
+    monkeypatch.setattr(command_history, "DATA_DIR", tmp_path / "database")  # Never write the real history

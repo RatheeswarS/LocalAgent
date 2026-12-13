@@ -5,6 +5,7 @@ import time
 from collections import deque
 
 from backend.agents.base_agent import BaseAgent, ConfirmationRequired, Emit, parse_json_object
+from backend.core.command_history import CLAUDE_CODE_TOOLS
 from backend.core.pin import pin_matches, redact_pin
 from backend.core.persona import assistant_name, now_text, persona_prompt, speaking_style, user_title
 
@@ -43,8 +44,9 @@ class ManagerAgent:
     """Central orchestrator: plans, routes to agents, gates risky actions, and remembers context."""
 
     def __init__(self, brain, agents: dict[str, BaseAgent], memory=None, skills=None, context_turns: int = 6,
-                 fast_router=None):
+                 fast_router=None, history=None):
         self.brain = brain
+        self.history = history  # CommandHistory: what was asked and whether Claude was needed
         self.agents = agents
         self.memory = memory
         self.skills = skills
@@ -261,7 +263,46 @@ RULES:
             "final_answer": answer,
         }
 
-    def handle_request(self, user_request: str, emit: Emit = None) -> dict:
+    def handle_request(self, user_request: str, emit: Emit = None, source: str = "chat") -> dict:
+        """Handle one request and record how it was handled (instantly, or with the Claude brain)."""
+        started = time.time()
+        calls_before = getattr(self.brain, "calls", 0)
+        pending_tool = (self.pending or {}).get("tool")
+        report = self._process(user_request, emit)
+        if self.history is not None:
+            try:
+                self._record(user_request, report, source, started, getattr(self.brain, "calls", 0) - calls_before, pending_tool)
+            except Exception as error:  # History must never break a reply
+                print(f"[Manager] could not record history: {error}")
+        return report
+
+    def _record(self, user_request: str, report: dict, source: str, started: float, brain_calls: int,
+                pending_tool: str | None) -> None:
+        goal = report.get("goal") or ""
+        agents = sorted({s.get("agent") for s in report.get("subtasks") or [] if s.get("agent") and s.get("agent") != "instant"})
+        tools = {pending_tool} if goal == "Confirmed action" and pending_tool else set()
+        started_build = goal == "Instant command" and getattr(self.fast_router, "started_claude_code", False)
+        claude_code = bool(tools & CLAUDE_CODE_TOOLS) or started_build
+        if goal == "Instant command":
+            route = "instant"
+        elif goal in {"Confirmed action", "Cancelled action", "PIN rejected"}:
+            route = "confirmation"
+        else:
+            route = "claude" if brain_calls else "local"
+        self.history.add({
+            "command": _short(redact_pin(user_request), 160),
+            "reply": _short(report.get("final_answer") or "", 200),
+            "source": source,
+            "route": route,
+            "used_claude": bool(brain_calls) or claude_code,
+            "brain_calls": brain_calls,
+            "claude_code": claude_code,
+            "agents": agents,
+            "status": report.get("status", "success"),
+            "seconds": round(time.time() - started, 1),
+        })
+
+    def _process(self, user_request: str, emit: Emit = None) -> dict:
         """Plan with memory + skills + conversation context, run subtasks, and reply."""
         notify = emit or (lambda event: None)
         with self._lock:  # One request at a time: agents share the brain and the laptop
