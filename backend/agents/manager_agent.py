@@ -5,7 +5,7 @@ import time
 from collections import deque
 
 from backend.agents.base_agent import BaseAgent, ConfirmationRequired, Emit, parse_json_object
-from backend.core.persona import assistant_name, now_text, persona_prompt, user_title
+from backend.core.persona import assistant_name, now_text, persona_prompt, speaking_style, user_title
 
 # Built-in "agents" the Manager handles itself (no tool loop)
 BUILTIN_AGENTS = {
@@ -87,7 +87,9 @@ RULES:
 8. Never pretend a capability exists. Use "unsupported" when no agent can do it.
 9. SPEED: if the request needs NO tools (chit-chat, general knowledge, explanations, advice, writing), use one "direct"
    subtask AND put the complete final answer in "reply", written as {assistant_name()} speaking: a calm, witty
-   British butler, concise, occasionally addressing the user as "{user_title()}". Otherwise "reply" must be null.
+   British butler talking naturally, occasionally addressing the user as "{user_title()}". Otherwise "reply" must be null.
+   The "reply" follows these rules:
+{speaking_style()}
 10. Never claim an action happened in "reply". Actions always need an agent subtask.
 """
 
@@ -197,7 +199,7 @@ RULES:
             f"The user asked: {user_request}\n\n"
             f"Your agents produced these results:\n{results}\n\n"
             "Write the single final reply to the user. Combine the results, keep source URLs and file names, "
-            "mention anything that failed. Do not mention internal agent names."
+            "mention anything that failed. Do not mention internal agent names. Open with a one- or two-sentence spoken answer; add details after it only if the user needs them."
         )
         reply = self.brain.ask(prompt, system_prompt=persona_prompt())
         if reply["status"] == "success" and reply["reply"].strip():

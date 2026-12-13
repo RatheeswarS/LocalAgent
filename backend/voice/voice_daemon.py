@@ -7,7 +7,9 @@ import asyncio
 import ctypes
 import os
 import queue
+import random
 import re
+import subprocess
 import tempfile
 import threading
 import time
@@ -17,7 +19,6 @@ from typing import Callable
 import numpy as np
 
 from backend.core.persona import assistant_name, user_title
-from backend.core.winutil import run_powershell
 
 SAMPLE_RATE = 16000
 FRAME = 480  # 30 ms
@@ -85,10 +86,15 @@ def open_microphone(sd, callback):
     raise RuntimeError("No usable microphone found.")
 
 
-def transcribe(model, audio: np.ndarray) -> str:
-    """Transcribe one utterance; drop low-confidence segments (noise, coughs, TV mumble)."""
+def transcribe(model, audio: np.ndarray, prompt: str | None = "") -> str:
+    """Transcribe one utterance; drop low-confidence segments (noise, coughs, TV mumble).
+
+    prompt="" biases toward the wake word; prompt=None disables the bias (used while Appu is talking,
+    so its own voice isn't misheard as "Hey Appu").
+    """
     segments, _info = model.transcribe(
-        normalize(audio), language="en", beam_size=5, initial_prompt=f"Hey {assistant_name()}.",
+        normalize(audio), language="en", beam_size=5,
+        initial_prompt=f"Hey {assistant_name()}." if prompt == "" else prompt,
         condition_on_previous_text=False, without_timestamps=True,
     )
     kept = [s.text for s in segments if not (s.no_speech_prob > 0.6 and s.avg_logprob < -1.0)]
@@ -119,6 +125,24 @@ def match_wake(transcript: str, name: str | None = None) -> tuple[bool, str]:
             consumed = start + len(match.group(0).split())
             return True, " ".join(words[consumed:]).strip(" ,.")
     return False, ""
+
+
+STOP_PATTERN = re.compile(
+    r"^(?:(?:ok|okay|please|just|now) )*(?:stop(?: talking| it| that| speaking| please)?|enough|that'?s enough|"
+    r"shut up|(?:be )?quiet|silence|hush)\b"
+)
+CONTINUE_PATTERN = re.compile(
+    r"^(?:(?:yes|yeah|yep|sure|ok|okay|please)[ ,]*)*(?:go on|continue|carry on|keep going|tell me more|more|go ahead|please)?$"
+)
+
+
+def is_stop_command(command: str) -> bool:
+    return bool(STOP_PATTERN.match(_normalize(command)))
+
+
+def is_continue_command(command: str) -> bool:
+    heard = _normalize(command)
+    return bool(heard) and bool(CONTINUE_PATTERN.match(heard))
 
 
 # ---------------------------------------------------------------- VAD
@@ -180,6 +204,21 @@ def clean_for_speech(text: str, limit: int = 600) -> str:
     return text
 
 
+def split_for_speech(text: str, max_sentences: int = 2, max_chars: int = 240) -> tuple[str, str]:
+    """Return (spoken_now, rest). Speak a short opening; the rest is offered with "Shall I go on?"."""
+    clean = clean_for_speech(text, limit=4000)
+    sentences = re.split(r"(?<=[.!?])\s+", clean)
+    head: list[str] = []
+    for sentence in sentences:
+        if head and (len(head) >= max_sentences or len(" ".join(head + [sentence])) > max_chars):
+            break
+        head.append(sentence)
+    rest = " ".join(sentences[len(head):]).strip()
+    if len(rest) < 40:  # Not worth stopping for a tiny remainder
+        return clean, ""
+    return " ".join(head), rest
+
+
 def chime() -> None:
     """Short 'I'm listening' tone. Very brief so the mic can stay open while it plays."""
     try:
@@ -191,39 +230,70 @@ def chime() -> None:
 
 
 class Speaker:
-    """Neural voice via edge-tts (needs internet), falling back to the offline Windows voice."""
+    """Neural voice via edge-tts (needs internet), falling back to the offline Windows voice.
+
+    Speech can be cut off at any moment: should_stop() is polled while audio plays.
+    """
 
     def __init__(self, voice: str):
         self.voice = voice
         self._winmm = ctypes.windll.winmm if os.name == "nt" else None
 
-    def say(self, text: str) -> None:
-        spoken = clean_for_speech(text)
-        if not spoken:
+    def say(self, text: str, should_stop: Callable[[], bool] = lambda: False, limit: int = 600) -> None:
+        spoken = clean_for_speech(text, limit=limit)
+        if not spoken or should_stop():
             return
         try:
-            self._neural(spoken)
+            self._neural(spoken, should_stop)
         except Exception as error:
+            if should_stop():
+                return
             log(f"neural TTS unavailable ({error}); using Windows voice")
-            run_powershell(
-                "Add-Type -AssemblyName System.Speech; $s = New-Object System.Speech.Synthesis.SpeechSynthesizer;"
-                "$v = $s.GetInstalledVoices() | Where-Object { $_.VoiceInfo.Culture.Name -eq 'en-GB' } | Select-Object -First 1;"
-                "if ($v) { $s.SelectVoice($v.VoiceInfo.Name) }; $s.Speak($env:APPU_SAY)",
-                env_vars={"APPU_SAY": spoken}, timeout=120,
-            )
+            self._windows_voice(spoken, should_stop)
 
-    def _neural(self, text: str) -> None:
+    def _neural(self, text: str, should_stop: Callable[[], bool]) -> None:
         import edge_tts
 
         path = Path(tempfile.gettempdir()) / f"appu_tts_{threading.get_ident()}.mp3"
         asyncio.run(edge_tts.Communicate(text, self.voice, rate="+4%").save(str(path)))
+        if should_stop():
+            path.unlink(missing_ok=True)
+            return
         mci = self._winmm.mciSendStringW
         mci("close appu_tts", None, 0, None)
         if mci(f'open "{path}" type mpegvideo alias appu_tts', None, 0, None) != 0:
             raise RuntimeError("could not open audio device")
-        mci("play appu_tts wait", None, 0, None)
-        mci("close appu_tts", None, 0, None)
-        path.unlink(missing_ok=True)
+        mci("play appu_tts", None, 0, None)
+        mode = ctypes.create_unicode_buffer(32)
+        try:
+            while not should_stop():
+                time.sleep(0.05)
+                if mci("status appu_tts mode", mode, 32, None) != 0 or mode.value != "playing":
+                    break
+        finally:
+            mci("stop appu_tts", None, 0, None)
+            mci("close appu_tts", None, 0, None)
+            path.unlink(missing_ok=True)
+
+    @staticmethod
+    def _windows_voice(text: str, should_stop: Callable[[], bool]) -> None:
+        script = (
+            "Add-Type -AssemblyName System.Speech; $s = New-Object System.Speech.Synthesis.SpeechSynthesizer;"
+            "$v = $s.GetInstalledVoices() | Where-Object { $_.VoiceInfo.Culture.Name -eq 'en-GB' } | Select-Object -First 1;"
+            "if ($v) { $s.SelectVoice($v.VoiceInfo.Name) }; $s.Speak($env:APPU_SAY)"
+        )
+        proc = subprocess.Popen(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+            env={**os.environ, "APPU_SAY": text}, stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        deadline = time.time() + 120
+        while proc.poll() is None:
+            if should_stop() or time.time() > deadline:
+                proc.kill()
+                break
+            time.sleep(0.05)
 
 
 # ---------------------------------------------------------------- desktop orb
@@ -231,8 +301,8 @@ class Speaker:
 class Orb:
     """Always-on-top arc-reactor orb showing Appu's state.
 
-    Drag anywhere on the disc to move it (position is remembered). Click: talk.
-    Right-click: menu (talk, mute, reset position, hide).
+    Drag anywhere on the disc to move it (position is remembered). Click: talk (or stop talking, while
+    Appu is speaking). Right-click: menu (talk, stop talking, mute, reset position, hide).
     """
 
     COLORS = {"idle": "#1fb5d6", "listening": "#ff5c6c", "thinking": "#3ee0ff", "speaking": "#7ff7ff",
@@ -240,9 +310,10 @@ class Orb:
     SIZE = 84
     POSITION_FILE = Path(__file__).resolve().parent.parent.parent / "database" / "orb.json"
 
-    def __init__(self, on_click: Callable[[], None], on_toggle_mute: Callable[[], None]):
+    def __init__(self, on_click: Callable[[], None], on_toggle_mute: Callable[[], None],
+                 on_stop: Callable[[], None] = lambda: None):
         self.state = "loading"
-        self.on_click, self.on_toggle_mute = on_click, on_toggle_mute
+        self.on_click, self.on_toggle_mute, self.on_stop = on_click, on_toggle_mute, on_stop
         self.visible = True
         self._reset_requested = False
         threading.Thread(target=self._run, name="appu-orb", daemon=True).start()
@@ -309,11 +380,14 @@ class Orb:
         def release(_event):
             if drag["moved"]:
                 self._save_position(root.winfo_x(), root.winfo_y())
+            elif self.state == "speaking":
+                self.on_stop()
             else:
                 self.on_click()
 
         menu = tk.Menu(root, tearoff=0, bg="#0a1424", fg="#d7e9f7", activebackground="#1a7a99", activeforeground="#ffffff")
         menu.add_command(label="Talk now", command=self.on_click)
+        menu.add_command(label="Stop talking  (Ctrl+Shift+Space)", command=self.on_stop)
         menu.add_command(label="Mute / unmute mic", command=self.on_toggle_mute)
         menu.add_separator()
         menu.add_command(label="Reset position", command=self.reset_position)
@@ -358,11 +432,33 @@ class Orb:
             canvas.create_oval(c - 27, c - 27, c + 27, c + 27, outline=color, width=1, dash=(3, 4))
             core = 12 + pulse * (7 if state in {"speaking", "listening"} else 3)
             canvas.create_oval(c - core, c - core, c + core, c + core, fill=color, outline="")
-            canvas.create_oval(c - 5, c - 5, c + 5, c + 5, fill="#e8fdff", outline="")
+            if state == "speaking":  # Stop glyph: click the orb to silence Appu
+                canvas.create_rectangle(c - 5, c - 5, c + 5, c + 5, fill="#071120", outline="")
+            else:
+                canvas.create_oval(c - 5, c - 5, c + 5, c + 5, fill="#e8fdff", outline="")
             root.after(50, draw)
 
         draw()
         root.mainloop()
+
+
+# ---------------------------------------------------------------- stop hotkey
+
+def watch_stop_hotkey(on_press: Callable[[], None]) -> None:
+    """Global Ctrl+Shift+Space: stop Appu talking. Runs its own Windows message loop (call in a thread)."""
+    if os.name != "nt":
+        return
+    from ctypes import wintypes
+
+    user32 = ctypes.windll.user32
+    mod_control, mod_shift, mod_norepeat, vk_space, wm_hotkey = 0x2, 0x4, 0x4000, 0x20, 0x0312
+    if not user32.RegisterHotKey(None, 1, mod_control | mod_shift | mod_norepeat, vk_space):
+        log("Ctrl+Shift+Space is taken by another app; stop hotkey disabled.")
+        return
+    msg = wintypes.MSG()
+    while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+        if msg.message == wm_hotkey:
+            on_press()
 
 
 # ---------------------------------------------------------------- daemon
@@ -383,6 +479,9 @@ class VoiceDaemon:
         self._speaking = threading.Event()
         self._busy = threading.Event()
         self._speech_queue: queue.Queue = queue.Queue()
+        self._speech_epoch = 0  # Bumped by stop_speaking(); queued/playing speech from older epochs is dropped
+        self._unsaid = ""  # Rest of a long reply, offered with "Shall I go on?"
+        self._last_ack = 0.0
         self._commands: queue.Queue = queue.Queue()
         self._audio: queue.Queue = queue.Queue(maxsize=400)
         self._stop = threading.Event()
@@ -392,7 +491,8 @@ class VoiceDaemon:
     # ----- public -----
     def start(self):
         if self.show_orb and os.name == "nt":
-            self.orb = Orb(on_click=self.listen_now, on_toggle_mute=self.toggle_mute)
+            self.orb = Orb(on_click=self.listen_now, on_toggle_mute=self.toggle_mute, on_stop=self.stop_speaking)
+        threading.Thread(target=watch_stop_hotkey, args=(self.stop_speaking,), name="appu-stop-hotkey", daemon=True).start()
         threading.Thread(target=self._speech_worker, name="appu-tts", daemon=True).start()
         threading.Thread(target=self._main, name="appu-voice", daemon=True).start()
         threading.Thread(target=self._command_worker, name="appu-voice-commands", daemon=True).start()
@@ -400,10 +500,24 @@ class VoiceDaemon:
     def stop(self):
         self._stop.set()
 
-    def say(self, text: str):
+    def say(self, text: str, limit: int = 600):
         """Queue text to be spoken (used for replies and proactive alerts)."""
         if text:
-            self._speech_queue.put(text)
+            self._speech_queue.put((self._speech_epoch, text, limit))
+
+    def stop_speaking(self) -> bool:
+        """Cut Appu off mid-sentence and drop anything still queued to say. Running tasks keep going."""
+        was_speaking = self._speaking.is_set() or not self._speech_queue.empty()
+        self._speech_epoch += 1
+        while not self._speech_queue.empty():
+            try:
+                self._speech_queue.get_nowait()
+            except queue.Empty:
+                break
+        self._follow_up_after_speech = 0
+        if was_speaking:
+            log("speech stopped by user")
+        return was_speaking
 
     def listen_now(self):
         """Orb click: skip the wake word and take the next utterance as a command."""
@@ -433,11 +547,13 @@ class VoiceDaemon:
 
     def _speech_worker(self):
         while not self._stop.is_set():
-            text = self._speech_queue.get()
+            epoch, text, limit = self._speech_queue.get()
+            if epoch != self._speech_epoch:
+                continue
             self._speaking.set()
             self._set_state("speaking")
             try:
-                self.speaker.say(text)
+                self.speaker.say(text, should_stop=lambda: epoch != self._speech_epoch, limit=limit)
             except Exception as error:
                 log(f"speech failed: {error}")
             finally:
@@ -476,11 +592,14 @@ class VoiceDaemon:
             return
 
         segmenter = UtteranceSegmenter()
+        # While Appu talks, only listen for "Appu, stop": short chunks, louder threshold (ignore its own echo)
+        barge = UtteranceSegmenter(min_level=0.006, end_frames=12, max_seconds=4, min_seconds=0.3)
+        barge_active = False
 
         def on_audio(indata, _frames, _time, _status):
-            if not self._speaking.is_set() and not self.muted:
+            if not self.muted:
                 try:
-                    self._audio.put_nowait(indata.mean(axis=1).astype(np.float32))
+                    self._audio.put_nowait((indata.mean(axis=1).astype(np.float32), self._speaking.is_set()))
                 except queue.Full:
                     pass
 
@@ -499,11 +618,27 @@ class VoiceDaemon:
 
         while not self._stop.is_set():
             try:
-                frame = self._audio.get(timeout=0.5)
+                frame, during_speech = self._audio.get(timeout=0.5)
             except queue.Empty:
                 if self.state == "listening" and time.time() > self.follow_up_until and not self._busy.is_set():
                     self._set_state("idle")
                 continue
+            if during_speech:
+                if not barge_active:
+                    barge_active = True
+                    barge.reset()
+                    segmenter.reset()
+                chunk = barge.feed(frame)
+                if chunk is not None:
+                    heard = transcribe(model, chunk, prompt=None)
+                    woke, command = match_wake(heard, assistant_name())
+                    if woke and is_stop_command(command):
+                        log(f"barge-in: {heard!r}")
+                        self.stop_speaking()
+                continue
+            if barge_active:
+                barge_active = False
+                segmenter.reset()
             utterance = segmenter.feed(frame)
             if utterance is None:
                 continue
@@ -543,6 +678,19 @@ class VoiceDaemon:
                         command = better
                     # Otherwise keep the first pass: the second may have swallowed "Appu" ("who opened ...")
             self.follow_up_until = 0
+            # "Appu, stop" while it's talking (or with a reply on hold) just silences it. When nothing is
+            # being said, "stop" goes to the manager as usual (e.g. to cancel a pending confirmation).
+            if is_stop_command(command) and (self.stop_speaking() or self._unsaid):
+                self._unsaid = ""
+                self._set_state("thinking" if self._busy.is_set() else "idle")
+                log(f"stop: {command}")
+                continue
+            if self._unsaid and is_continue_command(command):
+                rest, self._unsaid = self._unsaid, ""
+                log("continuing the previous reply")
+                self.say(rest, limit=4000)
+                continue
+            self._unsaid = ""
             queued = self._busy.is_set() or not self._commands.empty()
             log(f"command{' (queued, still working on the previous one)' if queued else ''}: {command}")
             threading.Thread(target=chime, daemon=True).start()  # "Got it"
@@ -564,16 +712,34 @@ class VoiceDaemon:
             command = self._commands.get()
             self._busy.set()
             self._set_state("thinking")
+            ack = threading.Timer(3.5, self._acknowledge)  # Only fires for slow tasks
+            ack.daemon = True
+            ack.start()
             try:
                 report = self.handle_command(command)
                 reply = report.get("final_answer") or "Done."
             except Exception as error:
                 report, reply = {}, f"I'm afraid something went wrong: {error}"
             finally:
+                ack.cancel()
                 if self._commands.empty():
                     self._busy.clear()
             log(f"reply: {reply[:200]}")
             # After speaking, keep listening briefly without the wake word so you can reply or confirm
+            confirming = report.get("status") == "needs_confirmation"
             if self._commands.empty():
-                self._follow_up_after_speech = 12 if report.get("status") == "needs_confirmation" else 6
-            self.say(reply)
+                self._follow_up_after_speech = 12 if confirming else 6
+            if confirming:
+                self.say(reply)
+                continue
+            spoken, self._unsaid = split_for_speech(reply)
+            self.say(f"{spoken} Shall I go on?" if self._unsaid else spoken, limit=4000)
+
+    def _acknowledge(self):
+        """A brief, human "on it" for slow tasks, at most once every 45 s."""
+        if not self._busy.is_set() or self._speaking.is_set() or time.time() - self._last_ack < 45:
+            return
+        self._last_ack = time.time()
+        title = user_title()
+        self.say(random.choice([f"On it, {title}.", "One moment.", "Give me a second.",
+                                f"Working on it, {title}.", "Bear with me."]))

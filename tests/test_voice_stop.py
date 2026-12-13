@@ -1,0 +1,50 @@
+import pytest
+
+from backend.core.persona import persona_prompt
+from backend.voice.voice_daemon import VoiceDaemon, is_continue_command, is_stop_command, split_for_speech
+
+
+@pytest.mark.parametrize("said", ["stop", "stop talking", "ok stop", "enough", "that's enough", "shut up", "be quiet", "Stop."])
+def test_stop_words(said):
+    assert is_stop_command(said)
+
+
+@pytest.mark.parametrize("said", ["open youtube", "stop the timer later", "play music", ""])
+def test_not_stop(said):
+    assert is_stop_command(said) == said.startswith("stop")
+
+
+@pytest.mark.parametrize("said, expected", [("go on", True), ("yes please", True), ("tell me more", True),
+                                            ("yeah, continue", True), ("open chrome", False), ("", False)])
+def test_continue_words(said, expected):
+    assert is_continue_command(said) is expected
+
+
+def test_short_reply_spoken_whole():
+    assert split_for_speech("It's 4 pm, sir.") == ("It's 4 pm, sir.", "")
+
+
+def test_long_reply_split():
+    reply = "First point here. Second point here. " + "More detail follows in this sentence. " * 6
+    spoken, rest = split_for_speech(reply)
+    assert spoken == "First point here. Second point here."
+    assert rest.startswith("More detail")
+
+
+def test_markdown_removed_before_speaking():
+    spoken, _ = split_for_speech("**Done.** See https://example.com for more.")
+    assert "*" not in spoken and "http" not in spoken
+
+
+def test_stop_speaking_drops_queue():
+    daemon = VoiceDaemon(handle_command=lambda c: {}, show_orb=False)
+    daemon.say("one")
+    daemon.say("two")
+    assert daemon.stop_speaking() is True
+    assert daemon._speech_queue.empty()
+    assert daemon.stop_speaking() is False
+
+
+def test_persona_asks_for_short_spoken_replies():
+    prompt = persona_prompt()
+    assert "ONE or TWO short sentences" in prompt and "JARVIS" in prompt

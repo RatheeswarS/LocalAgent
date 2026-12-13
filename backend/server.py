@@ -264,6 +264,15 @@ def get_status(x_appu_pin: str | None = Header(default=None)):
     }
 
 
+@app.post("/voice/stop")
+def voice_stop(x_appu_pin: str | None = Header(default=None)):
+    """Silence the laptop voice mid-reply (the HUD reactor's tap-to-stop). Running tasks keep going."""
+    verify_pin(x_appu_pin)
+    if not voice:
+        return {"status": "success", "stopped": False, "message": "Desktop voice is off."}
+    return {"status": "success", "stopped": voice.stop_speaking()}
+
+
 @app.get("/files/list")
 def browse_files(
     folder: str = Query(default="workspace"),

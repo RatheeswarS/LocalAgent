@@ -386,7 +386,7 @@
     <!-- HUD / SYSTEMS VIEW -->
     <aside id="hud-view" class="view hidden">
       <div class="core-wrap">
-        <div id="core" class="core" title="Tap to talk"><div class="ring r1"></div><div class="ring r2"></div><div class="ring r3"></div><div class="ring r4"></div><div class="heart"></div></div>
+        <div id="core" class="core" title="Tap to talk · tap while speaking to stop"><div class="ring r1"></div><div class="ring r2"></div><div class="ring r3"></div><div class="ring r4"></div><div class="heart"></div></div>
         <div id="core-label" class="core-label">Standing by</div>
         <div id="desktop-voice" class="meta"></div>
       </div>
@@ -698,7 +698,22 @@
     }
 
     micBtn.addEventListener("click", startPushToTalk);
-    core.addEventListener("click", startPushToTalk);
+    /* Reactor tap: stop Appu talking (browser and laptop voice); otherwise talk. */
+    let desktopSpeaking = false;
+    async function stopAllSpeech() {
+      stopSpeaking();
+      desktopSpeaking = false;
+      if (!busy) setCoreState("idle");
+      resumeWake();
+      try {
+        await fetch("/voice/stop", { method: "POST", headers: { "X-Appu-Pin": getPin() } });
+      } catch { /* laptop unreachable: browser speech is already stopped */ }
+    }
+    core.addEventListener("click", () => {
+      const browserSpeaking = "speechSynthesis" in window && window.speechSynthesis.speaking;
+      if (browserSpeaking || desktopSpeaking) return stopAllSpeech();
+      startPushToTalk();
+    });
 
     function normalize(text) { return text.toLowerCase().replace(/[^a-z0-9 ]/g, " ").replace(/\s+/g, " ").trim(); }
 
@@ -1235,6 +1250,18 @@
 
         renderReminders(s.reminders || []);
         const dv = s.voice || {};
+        const wasDesktopSpeaking = desktopSpeaking;
+        desktopSpeaking = dv.state === "speaking";
+        const browserSpeaking = "speechSynthesis" in window && window.speechSynthesis.speaking;
+        if (!busy && !pttListening && !browserSpeaking) {
+          if (desktopSpeaking) setCoreState("speaking", "Speaking · tap to stop");
+          else if (wasDesktopSpeaking) setCoreState("idle");
+        }
+        // Laptop voice is active: check again soon so tap-to-stop knows it's talking
+        if (["speaking", "thinking", "listening"].includes(dv.state)) {
+          clearTimeout(refreshStatus.soon);
+          refreshStatus.soon = setTimeout(refreshStatus, 2000);
+        }
         $("desktop-voice").textContent = dv.state === "off" ? "Desktop voice off" : dv.error ? `Desktop voice: ${dv.error}` : `Desktop voice: ${dv.muted ? "muted" : dv.state} · say "${assistantName}, ..."`;
         $("todo-count").textContent = s.open_todos ? `${s.open_todos} open todo${s.open_todos === 1 ? "" : "s"}` : "Todo list clear.";
       } catch {
