@@ -231,6 +231,7 @@
     .appu { align-self: flex-start; background: rgba(14, 27, 48, 0.9); border: 1px solid var(--line); border-left: 2px solid var(--cyan); }
     .appu.alert-msg { border-left-color: var(--amber); }
     .meta { margin-top: 8px; font-size: 0.72rem; color: var(--muted); }
+    .quiet-done { color: var(--green); font-size: 0.8rem; padding-top: 6px; padding-bottom: 6px; opacity: 0.85; }
     .progress { font-family: Consolas, "Cascadia Mono", monospace; font-size: 0.76rem; color: var(--muted); display: flex; flex-direction: column; gap: 3px; }
     .progress .line.done { color: var(--green); }
     .progress .line.fail { color: var(--red); }
@@ -1159,7 +1160,9 @@
     }
 
     function renderFinal(bubble, data) {
-      bubble.textContent = data.reply || "No response received.";
+      bubble.textContent = data.quiet ? "✓ Done" : (data.reply || "No response received.");
+      bubble.classList.toggle("quiet-done", Boolean(data.quiet));
+      if (data.quiet) bubble.title = data.reply || "";
       if (data.subtasks && data.subtasks.length) {
         const meta = document.createElement("div");
         meta.className = "meta";
@@ -1177,6 +1180,11 @@
         const choose = (answer) => { yes.disabled = no.disabled = true; sendChatMessage(answer); };
         yes.addEventListener("click", () => choose("confirm"));
         no.addEventListener("click", () => choose("cancel"));
+        if (/\bPIN\b/.test(data.reply || "")) {  // PIN-protected: "confirm" isn't enough, type the PIN instead
+          yes.hidden = true;
+          setPinEntry(true);
+          setTimeout(() => setPinEntry(false), 120000);
+        }
         row.append(yes, no);
         bubble.appendChild(row);
         setCoreState("alert", "Awaiting confirmation");
@@ -1202,6 +1210,14 @@
       }
     }
 
+    let awaitingPin = false;
+    function setPinEntry(on) {
+      awaitingPin = on;
+      msgInput.type = on ? "password" : "text";  // Hide the PIN while typing it
+      msgInput.placeholder = on ? "Type your PIN to confirm..." : "How can I help?";
+      if (on) msgInput.focus();
+    }
+
     async function sendChatMessage(rawMessage) {
       const message = (rawMessage || "").trim();
       const pin = getPin();
@@ -1212,7 +1228,8 @@
       busy = true;
       stopSpeaking();
       pauseWake();
-      addMessage(message, "user");
+      addMessage(awaitingPin ? "•••••• (PIN)" : message, "user");  // Never show the PIN in the chat
+      if (awaitingPin) setPinEntry(false);
       msgInput.value = "";
       sendBtn.disabled = true;
       micBtn.disabled = true;
@@ -1258,7 +1275,7 @@
         renderFinal(bubble, finalData);
         logActivity(finalData.status === "needs_confirmation" ? "Awaiting your confirmation" : "Task complete", finalData.status === "needs_confirmation");
         if (finalData.status !== "needs_confirmation") setCoreState("idle");
-        replySpoken = speak(finalData.reply);
+        replySpoken = finalData.quiet ? false : speak(finalData.reply);
       } catch (error) {
         bubble.textContent = `I couldn't reach the server (${error.message}). Is it running?`;
         setCoreState("idle");

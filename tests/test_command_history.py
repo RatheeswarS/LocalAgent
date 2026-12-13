@@ -69,3 +69,29 @@ def test_history_survives_restart_and_is_newest_first(tmp_path):
     again = CommandHistory(tmp_path / "h.json")
     assert [i["command"] for i in again.recent()] == ["two", "one"]
     assert again.summary() == {"total": 2, "instant": 1, "claude": 1, "local": 0}
+
+
+class ActionBrain:
+    """Planner sends work to an agent; the agent reports [done]."""
+
+    def ask(self, prompt, system_prompt=None):
+        if "Decide your next JSON action" in prompt:
+            return {"status": "success", "reply": '{"action": "final_answer", "message": "[done]"}'}
+        return {"status": "success", "reply": '{"goal": "act", "subtasks": [{"id": 1, "agent": "system_agent", "instruction": "switch to vs code"}], "reply": null}'}
+
+
+def test_successful_action_through_claude_is_quiet(tmp_path):
+    from backend.agents.system_agent import SystemAgent
+
+    brain = CountingBrain(ActionBrain())
+    agents = {"system_agent": SystemAgent(brain=brain, registry=ToolRegistry())}
+    m = ManagerAgent(brain=brain, agents=agents, fast_router=Router(), history=CommandHistory(tmp_path / "h.json"))
+    report = m.handle_request("please bring my editor forward")
+    assert report["quiet"] is True and report["final_answer"] == "Done."
+
+
+def test_instant_quiet_flag_passes_through(tmp_path):
+    class QuietRouter(Router):
+        last_quiet = True
+    m = ManagerAgent(brain=CountingBrain(Brain()), agents={}, fast_router=QuietRouter(), history=CommandHistory(tmp_path / "h.json"))
+    assert m.handle_request("open youtube")["quiet"] is True

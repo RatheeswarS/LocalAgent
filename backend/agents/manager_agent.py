@@ -35,6 +35,11 @@ Instructions:
 Keep it under 15 lines. Name: 3-40 chars, lowercase letters/digits/underscores only."""
 
 
+def is_done_marker(text: str | None) -> bool:
+    """Agents answer exactly [done] when an action worked and there's nothing to report."""
+    return (text or "").strip().strip(".").lower() in {"[done]", "done]", "[done"}
+
+
 def _short(text: str, limit: int = MAX_TURN_CHARS) -> str:
     text = (text or "").strip()
     return text if len(text) <= limit else text[:limit] + "..."
@@ -200,7 +205,7 @@ RULES:
         emit({"type": "subtask", "id": 1, "agent": pending["agent"], "status": "completed" if ok else "failed"})
         return self._finish(user_request, answer, goal="Confirmed action", subtasks=[
             {"id": 1, "agent": pending["agent"], "status": "completed" if ok else "failed", "output": answer}
-        ])
+        ], status="success" if ok else "error", quiet=ok)
 
     # ---------- built-in agents ----------
 
@@ -240,7 +245,9 @@ RULES:
             f"The user asked: {user_request}\n\n"
             f"Your agents produced these results:\n{results}\n\n"
             "Write the single final reply to the user. Combine the results, keep source URLs and file names, "
-            "mention anything that failed. Do not mention internal agent names. Open with a one- or two-sentence spoken answer; add details after it only if the user needs them."
+            "mention anything that failed. Do not mention internal agent names. Open with a one- or two-sentence spoken answer; add details after it only if the user needs them. "
+            "If the user only asked for actions, every action succeeded, and there's nothing they need to hear, "
+            "reply with exactly [done] and nothing else."
         )
         reply = self.brain.ask(prompt, system_prompt=persona_prompt())
         if reply["status"] == "success" and reply["reply"].strip():
@@ -250,7 +257,8 @@ RULES:
     # ---------- main entry ----------
 
     def _finish(self, user_request: str, answer: str, goal: str | None, subtasks: list[dict],
-                skill_used: str | None = None, status: str = "success") -> dict:
+                skill_used: str | None = None, status: str = "success", quiet: bool = False) -> dict:
+        """quiet=True: an action that simply worked. Voice and the HUD stay silent (the user only hears problems)."""
         user_request = redact_pin(user_request)  # The PIN never goes into conversation context or memory
         self.recent_turns.append((_short(user_request), _short(answer)))
         if self.memory:
@@ -261,6 +269,7 @@ RULES:
             "skill_used": skill_used,
             "subtasks": subtasks,
             "final_answer": answer,
+            "quiet": quiet,
         }
 
     def handle_request(self, user_request: str, emit: Emit = None, source: str = "chat") -> dict:
@@ -316,7 +325,7 @@ RULES:
                     notify({"type": "subtask", "id": 1, "agent": "instant", "status": "completed"})
                     return self._finish(user_request, instant, "Instant command", [
                         {"id": 1, "agent": "instant", "status": "completed", "output": instant}
-                    ])
+                    ], quiet=getattr(self.fast_router, "last_quiet", False))
 
             print(f"\n[Manager] Planning: {redact_pin(user_request)}")
             notify({"type": "planning"})
@@ -413,14 +422,19 @@ RULES:
                                     status="needs_confirmation")
 
             ran = [s for s in subtasks if s["status"] != "skipped"]
-            if len(ran) == 1:
+            if all(is_done_marker(s.get("output")) and s["status"] == "completed" for s in ran):
+                final_answer = "[done]"  # Every step was an action that simply worked: nothing to say
+            elif len(ran) == 1:
                 final_answer = ran[0]["output"] or "Done."
             else:
                 notify({"type": "synthesizing"})
                 final_answer = self.synthesize(user_request, ran)
+            quiet = is_done_marker(final_answer) and all(s["status"] == "completed" for s in ran)
+            if is_done_marker(final_answer):
+                final_answer = "Done."
 
             return self._finish(user_request, final_answer, plan.get("goal"), subtasks,
-                                skill_name if skill_text else None)
+                                skill_name if skill_text else None, quiet=quiet)
 
 
 if __name__ == "__main__":

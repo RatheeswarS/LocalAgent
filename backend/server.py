@@ -142,6 +142,7 @@ def public_report(report: dict) -> dict:
         "goal": report.get("goal"),
         "skill": report.get("skill_used"),
         "reply": report.get("final_answer"),
+        "quiet": bool(report.get("quiet")),
         "subtasks": [
             {"id": step.get("id"), "agent": step.get("agent"), "status": step.get("status")}
             for step in (report.get("subtasks") or [])

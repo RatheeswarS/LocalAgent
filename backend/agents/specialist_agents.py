@@ -96,7 +96,9 @@ class OperatorAgent(BaseAgent):
     """Last-resort general laptop operator backed by Claude Code with full tools."""
 
     name = "operator_agent"
-    description = "LAST RESORT for laptop tasks no other agent can do (e.g. organize/move/rename files anywhere, install software, run PowerShell, convert files). Runs a full-power assistant after user confirmation."
+    description = ("LAST RESORT for laptop tasks no other agent can do (e.g. organize/move/rename files anywhere, install software, "
+                   "run PowerShell, convert files). Runs a full-power assistant after user confirmation. NEVER use it for switching "
+                   "windows or apps (system_agent switch_to_window) or for opening, closing or switching browser tabs (browser_agent).")
     role = "You are Appu's Operator Agent. You hand complex laptop tasks to a full-power assistant."
     extra_rules = [
         "Call run_laptop_task once with a precise, self-contained task description, then report its result.",

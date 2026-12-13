@@ -134,3 +134,67 @@ def test_camera_is_approved_and_closable():
     from backend.tools.system_tools import APPROVED_APPS, CLOSABLE_APPS
     assert APPROVED_APPS["camera"] == "microsoft.windows.camera:"
     assert CLOSABLE_APPS["camera"] == ["windowscamera.exe"]
+
+
+# ---------------- silent on success, speak on problems / answers
+
+def test_actions_are_quiet(router, calls):
+    assert router.try_handle("close this tab") and router.last_quiet is True
+    assert router.try_handle("next tab") and router.last_quiet is True
+
+
+def test_answers_are_spoken(router, calls, monkeypatch):
+    assert router.try_handle("what time is it") and router.last_quiet is False
+    assert router.try_handle("what tabs are open") and router.last_quiet is False
+
+
+def test_problems_are_spoken(router, calls, monkeypatch):
+    monkeypatch.setattr(fr.chrome_tabs, "close_chrome_tab",
+                        lambda name, close_all_matches=False: {"status": "error", "result": "no_match", "message": "x"})
+    reply = router.try_handle("close the netflix tab")
+    assert reply == "There's no netflix tab open." and router.last_quiet is False
+
+
+# ---------------- windows
+
+@pytest.fixture
+def windows(monkeypatch):
+    switched = []
+    open_windows = {"vs code", "bs code", "ps code", "whatsapp"}
+    monkeypatch.setattr(tab_tools, "find_window", lambda name: (1, name) if any(w in name for w in open_windows) else None)
+    monkeypatch.setattr(tab_tools, "switch_to_window",
+                        lambda name: switched.append(name) or {"status": "success", "message": f"Switched to {name}."})
+    return switched
+
+
+@pytest.mark.parametrize("said", ["switch to vs code", "switch to the vs code window", "switch to existing bs code window",
+                                  "open the existing ps code window", "focus vs code", "bring up whatsapp", "go to the vs code window"])
+def test_switch_window_needs_no_confirmation(router, calls, windows, said):
+    assert router.try_handle(said)
+    assert windows and router.last_quiet is True
+
+
+def test_open_running_app_switches_instead_of_launching(router, calls, windows):
+    assert router.try_handle("open vs code")
+    assert windows == ["vs code"] and not any(c[0] == "open_app" for c in calls)
+
+
+def test_missing_window_is_reported(router, calls, monkeypatch):
+    monkeypatch.setattr(tab_tools, "switch_to_window", lambda name: {"status": "error", "message": "I don't see a spotify window open."})
+    assert router.try_handle("switch to the spotify window") == "I don't see a spotify window open."
+    assert router.last_quiet is False
+
+
+# ---------------- several tabs at once
+
+def test_close_several_named_tabs(router, calls, monkeypatch):
+    closed = []
+    open_tabs = {"Gmail", "leetcode", "GitHub"}
+    def close(name, close_all_matches=False):
+        if name in open_tabs:
+            closed.append(name)
+            return {"status": "success", "message": f"Closed {name}."}
+        return {"status": "error", "result": "no_match", "message": "none"}
+    monkeypatch.setattr(fr.chrome_tabs, "close_chrome_tab", close)
+    assert router.try_handle("close the gmail, leetcode and github tabs")
+    assert sorted(closed) == ["GitHub", "Gmail", "leetcode"] and router.last_quiet is True

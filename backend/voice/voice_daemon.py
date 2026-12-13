@@ -803,6 +803,13 @@ class VoiceDaemon:
             if confirming:
                 self.say(reply)
                 continue
+            if report.get("quiet"):  # The action simply worked: stay silent, speak only about problems
+                self._unsaid = ""
+                if self._commands.empty():
+                    self.conversation_until = time.time() + CONVERSATION_SECONDS
+                    self._follow_up_after_speech = 0
+                    self._set_state("muted" if self.muted else "idle")
+                continue
             spoken, self._unsaid = split_for_speech(reply)
             self.say(f"{spoken} Shall I go on?" if self._unsaid else spoken, limit=4000)
 

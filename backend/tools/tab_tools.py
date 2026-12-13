@@ -268,3 +268,82 @@ def open_folder(name: str) -> dict:
         return {"status": "error", "message": f"Unknown folder '{name}'."}
     os.startfile(str(path))
     return _ok(f"Opening {path.name or 'your home folder'}.")
+
+
+# ---------------------------------------------------------------- switch to an app window
+
+# Spoken name -> process names. Speech often mishears "VS Code" ("bs code", "ps code", "v s code").
+WINDOW_ALIASES = {
+    "vs code": ["code.exe"], "vscode": ["code.exe"], "visual studio code": ["code.exe"], "code": ["code.exe"],
+    "bs code": ["code.exe"], "ps code": ["code.exe"], "vs court": ["code.exe"], "v s code": ["code.exe"],
+    "chrome": ["chrome.exe"], "google chrome": ["chrome.exe"], "browser": ["chrome.exe", "msedge.exe"],
+    "edge": ["msedge.exe"], "file explorer": ["explorer.exe"], "explorer": ["explorer.exe"], "files": ["explorer.exe"],
+    "notepad": ["notepad.exe"], "spotify": ["spotify.exe"], "whatsapp": ["whatsapp.exe", "whatsapp.root.exe"],
+    "telegram": ["telegram.exe"], "discord": ["discord.exe"], "terminal": ["windowsterminal.exe"],
+    "powershell": ["powershell.exe", "windowsterminal.exe"], "command prompt": ["cmd.exe", "windowsterminal.exe"],
+    "word": ["winword.exe"], "excel": ["excel.exe"], "powerpoint": ["powerpnt.exe"], "outlook": ["outlook.exe", "olk.exe"],
+    "teams": ["ms-teams.exe", "teams.exe"], "zoom": ["zoom.exe"], "camera": ["windowscamera.exe", "applicationframehost.exe"],
+    "calculator": ["calculatorapp.exe", "applicationframehost.exe"], "settings": ["systemsettings.exe", "applicationframehost.exe"],
+    "paint": ["mspaint.exe"], "claude": ["claude.exe"], "steam": ["steam.exe"], "vlc": ["vlc.exe"],
+}
+
+
+def _visible_windows() -> list[tuple[int, str, str]]:
+    """(hwnd, title, process name) for every visible, titled top-level window, front-most first."""
+    import psutil
+    from ctypes import wintypes
+
+    from backend.tools.screen_tools import _window_pid
+
+    names: dict[int, str] = {}
+    found: list[tuple[int, str, str]] = []
+
+    @ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
+    def visit(hwnd, _):
+        if user32.IsWindowVisible(hwnd) and user32.GetWindowTextLengthW(hwnd):
+            pid = _window_pid(hwnd)
+            if pid not in names:
+                try:
+                    names[pid] = psutil.Process(pid).name().lower()
+                except psutil.Error:
+                    names[pid] = ""
+            title = _title(hwnd)
+            if title not in {"Program Manager", "Windows Input Experience"} and names[pid] != "textinputhost.exe":
+                found.append((int(hwnd), title, names[pid]))
+        return True
+
+    user32.EnumWindows(visit, 0)
+    return found
+
+
+def find_window(name: str) -> tuple[int, str] | None:
+    """Best open window for a spoken app name or part of a window title."""
+    wanted = re.sub(r"\s+", " ", (name or "").lower().strip())
+    wanted = re.sub(r"^(?:(?:the|my|existing|already|open|opened|running|current)\s+)+", "", wanted)
+    wanted = re.sub(r"(?:\s+(?:window|windows|app|application|editor|again))+$", "", wanted).strip()
+    if not wanted:
+        return None
+    windows = _visible_windows()
+    processes = WINDOW_ALIASES.get(wanted) or WINDOW_ALIASES.get(wanted.replace(" ", ""))
+    if processes:
+        for hwnd, title, process in windows:
+            if process in processes and (process != "applicationframehost.exe" or wanted in title.lower()):
+                return hwnd, title
+    compact = wanted.replace(" ", "")
+    for hwnd, title, process in windows:  # Part of the title, e.g. "appu.log" or "LocalAgent"
+        if compact in title.lower().replace(" ", "") or compact == process.removesuffix(".exe"):
+            return hwnd, title
+    return None
+
+
+def switch_to_window(name: str) -> dict:
+    """Bring an already-open app window to the front (e.g. 'vs code', 'whatsapp', 'file explorer', or part of a
+    window title). Never starts a new app."""
+    if not user32:
+        return {"status": "error", "message": "Window switching only works on Windows."}
+    found = find_window(name)
+    if not found:
+        return {"status": "error", "result": "no_window", "message": f"I don't see a {name} window open."}
+    hwnd, title = found
+    force_foreground(hwnd)
+    return _ok(f"Switched to {title}.", title=title)

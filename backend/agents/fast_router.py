@@ -88,16 +88,16 @@ class FastRouter:
         self.orb_control = None  # Set by the server once the desktop voice/orb is running
         self._raw = ""  # Original text of the current command (before lowercasing)
         self.rules = [
-            (r"(?:hi|hello|hey there|good (?:morning|afternoon|evening))", self._greet),
-            (r"(?:thanks|thank you|thank you so much|cheers)", lambda m: f"Always a pleasure, {user_title()}."),
+            (r"(?:hi|hello|hey there|good (?:morning|afternoon|evening))", self._info(self._greet)),
+            (r"(?:thanks|thank you|thank you so much|cheers)", self._info(lambda m: f"Always a pleasure, {user_title()}.")),
             (r"(?:show|share|mirror|cast|display|open)(?: me)?(?: my| the)?(?: laptop'?s?| computer'?s?| pc'?s?)? screen"
              r"(?: (?:on|to) (?:my |the )?(?:phone|mobile))?|(?:show|let me see) (?:my |the )?(?:laptop|computer|desktop) on (?:my |the )?phone",
              self._share_screen),
             (r"(hide|show|bring back|unhide)(?: the| my)? (?:orb|reactor|arc reactor|bubble|circle|icon)", self._orb),
-            (r"(?:what(?:'s| is) the time|what time is it|time|tell me the time|current time)", self._time),
-            (r"(?:what(?:'s| is) (?:the )?(?:date|day)(?: today)?|today'?s date|what day is (?:it|today))", self._date),
-            (r"(?:how much battery(?: do i have| is left)?|battery(?: status| level| percentage)?|what'?s my battery(?: level)?)", self._battery),
-            (r"(?:system status|status report|how'?s my (?:laptop|system|computer)(?: doing)?|system check)", self._status),
+            (r"(?:what(?:'s| is) the time|what time is it|time|tell me the time|current time)", self._info(self._time)),
+            (r"(?:what(?:'s| is) (?:the )?(?:date|day)(?: today)?|today'?s date|what day is (?:it|today))", self._info(self._date)),
+            (r"(?:how much battery(?: do i have| is left)?|battery(?: status| level| percentage)?|what'?s my battery(?: level)?)", self._info(self._battery)),
+            (r"(?:system status|status report|how'?s my (?:laptop|system|computer)(?: doing)?|system check)", self._info(self._status)),
             (r"(?:take a |grab a )?screenshot|take a screen ?shot|capture (?:the )?screen", self._screenshot),
             (r"(?:mute|mute (?:the )?(?:sound|audio|volume)|unmute|unmute (?:the )?(?:sound|audio|volume))", self._mute),
             (r"(?:set |change )?(?:the )?volume to (\w+)(?: percent| %)?", self._volume_set),
@@ -106,13 +106,13 @@ class FastRouter:
             (r"(?:set |change )?(?:the )?(?:screen )?brightness to (\w+)(?: percent| %)?", self._brightness_set),
             (r"(?:turn )?(?:the )?(?:screen )?brightness (up|down)|(increase|raise|decrease|lower|reduce|dim) (?:the )?(?:screen )?brightness", self._brightness),
             # ----- self-upgrade (straight to the upgrader, no planning step) -----
-            (UPGRADE_REQUEST, self._start_upgrade),
+            (UPGRADE_REQUEST, self._info(self._start_upgrade)),
             (r"(?:install|apply|use|merge)(?: the| my| your| that)?(?: new)? (?:upgrade|update)s?|install it|apply it",
-             self._apply_upgrade),
-            (r"merge(?: all)?(?: your| the| appu'?s?| pending| leftover| old)* (?:upgrade )?(?:branches|upgrades)", self._merge_upgrades),
-            (r"(?:discard|cancel|drop|throw away|delete)(?: the| that| my)? (?:upgrade|update)", self._discard_upgrade),
+             self._info(self._apply_upgrade)),
+            (r"merge(?: all)?(?: your| the| appu'?s?| pending| leftover| old)* (?:upgrade )?(?:branches|upgrades)", self._info(self._merge_upgrades)),
+            (r"(?:discard|cancel|drop|throw away|delete)(?: the| that| my)? (?:upgrade|update)", self._info(self._discard_upgrade)),
             (r"(?:how'?s|how is|what'?s|status of|check)(?: the| my| your)? (?:upgrade|update)(?: going| status| doing)?|upgrade status|is the upgrade (?:ready|done)",
-             self._upgrade_status),
+             self._info(self._upgrade_status)),
             # ----- type an address into the user's own browser address bar -----
             (r"(?:type|enter|put|paste|write)(?: in)? (?:the )?(?:address |url |web address |website |link )?(.+?) "
              r"(?:in|into|on) (?:the |my )?(?:chrome |browser )?(?:address|url|search|location|omni) ?(?:bar|box)"
@@ -135,12 +135,15 @@ class FastRouter:
              lambda m: self._browser("previous_tab")),
             (r"(?:go to |switch to |move to |jump to |open )?(?:the )?(first|second|third|fourth|fifth|sixth|seventh|eighth|last|"
              r"\d(?:st|nd|rd|th)?) tab|(?:go to |switch to )?tab (?:number )?(\w+)", self._tab_number),
+            (r"(?:switch|go|move|jump|change|take me|get me)(?: back)? to (?:the |my )?(.+?) window|"
+             r"(?:focus|bring up|bring forward|bring back|show me|show|open|go to|switch to)(?: on)? (?:the |my )?(?:existing|already open|open|opened|running) (.+?)(?: window| app)?|"
+             r"(?:focus|bring (?:up|forward)) (?:the |my )?(.+?)(?: window| app)?", self._switch_window),
             (r"(?:switch|go|move|jump|change|take me)(?: back)? to (?:the |my )?(.+?) " + TAB, self._switch_tab),
             (r"(?:switch|change|swap) to (?:the |my )?(.+)", self._switch_or_open),
             (r"(?:what|which) tabs? (?:are|do i have) open|(?:list|show)(?: me)?(?: all| my| the)*(?: open)? tabs|how many tabs(?: are open| do i have)?(?: open)?",
-             lambda m: tab_tools.list_tabs()["message"]),
+             self._info(lambda m: tab_tools.list_tabs()["message"])),
             (r"(?:what|which) (?:tab|page|site|website) (?:am i on|is this|is open)|what'?s (?:this|the current) (?:tab|page)",
-             lambda m: tab_tools.current_tab()["message"]),
+             self._info(lambda m: tab_tools.current_tab()["message"])),
             (r"(?:reload|refresh)(?: the| this)?(?: page| tab| website| site)?", lambda m: self._browser("reload", "Refreshed.")),
             (r"hard (?:reload|refresh)(?: the| this)?(?: page)?", lambda m: self._browser("hard_reload", "Refreshed.")),
             (r"(?:go )?back(?: a| one)? page|go back|previous page|back", lambda m: self._browser("back")),
@@ -166,15 +169,15 @@ class FastRouter:
             (r"snap (?:it |this |the window |window )?(?:to the )?(left|right)", lambda m: self._window(f"snap_{m.group(1)}")),
             (r"(?:open|show|go to)(?: me)?(?: my| the)? (downloads?|documents?|desktop|pictures?|photos|music|videos?)(?: folder)?", self._folder),
             (r"lock(?: my| the)?(?: laptop| computer| pc| screen| system| it)", self._lock),
-            (r"(?:cpu|ram|memory|disk|storage) (?:usage|status|level)|how much (?:ram|memory|cpu|storage|disk space)(?: is (?:used|left|free))?", self._status),
+            (r"(?:cpu|ram|memory|disk|storage) (?:usage|status|level)|how much (?:ram|memory|cpu|storage|disk space)(?: is (?:used|left|free))?", self._info(self._status)),
             # ----- todos, notes, clipboard, reminders -----
             (r"add (.+?) to (?:my |the )?(?:todo|to do|to-do|task)s?(?: list)?|(?:new |add (?:a )?)(?:todo|to do|task):? (.+)", self._add_todo),
             (r"(?:what are|show|list|read)(?: me)? my (?:todos|to dos|to-dos|tasks)|what'?s on my (?:todo|to do|to-do) list|(?:my )?(?:todo|to do) list",
-             self._list_todos),
+             self._info(self._list_todos)),
             (r"(?:take|make|save|write)(?: a)? note:? (.+)|note (?:down |that )?(.+)", self._note),
-            (r"(?:read|show)(?: me)? my (?:quick )?notes|what are my notes", self._read_notes),
-            (r"what'?s (?:on|in) (?:my |the )?clipboard|read (?:my |the )?clipboard", self._clipboard),
-            (r"(?:what are|show|list)(?: me)? my reminders|any reminders|do i have any reminders", self._list_reminders),
+            (r"(?:read|show)(?: me)? my (?:quick )?notes|what are my notes", self._info(self._read_notes)),
+            (r"what'?s (?:on|in) (?:my |the )?clipboard|read (?:my |the )?clipboard", self._info(self._clipboard)),
+            (r"(?:what are|show|list)(?: me)? my reminders|any reminders|do i have any reminders", self._info(self._list_reminders)),
             (r"(pause|resume|stop)(?: the)?(?: music| song| video| playback| media)?|(?:play|continue)(?: the)?(?: music| song| video| media)?",
              self._media_toggle),
             (r"(?:next|skip)(?: the)?(?: song| track| video)?|play (?:the )?next(?: song| track| video)?|skip this(?: song| track| video)?", lambda m: self._media("next")),
@@ -189,7 +192,28 @@ class FastRouter:
 
     # ------------------------------------------------------------ entry point
     def try_handle(self, text: str) -> str | None:
+        """Run an instant command. Afterwards self.last_quiet says whether it was a plain action that worked
+        (nothing to say), as opposed to an answer, a question back, or a problem."""
         self.started_claude_code = False  # Set when an instant command hands work to Claude Code (self-upgrade)
+        self._answered = self._issue = False
+        self.last_quiet = False
+        reply = self._try_handle(text)
+        self.last_quiet = bool(reply) and not self._answered and not self._issue
+        return reply
+
+    def _info(self, handler):
+        """Wrap handlers whose reply is information the user asked for (time, battery, tab list...)."""
+        def answer(m):
+            self._answered = True
+            return handler(m)
+        return answer
+
+    def _issue_reply(self, message: str) -> str:
+        """A problem or a question back to the user: always spoken."""
+        self._issue = True
+        return message
+
+    def _try_handle(self, text: str) -> str | None:
         self._raw = re.sub(r"\s+", " ", text or "")
         cleaned = re.sub(r"[?!,]+|\.(?=\s|$)", " ", (text or "").lower()).strip()  # keep dots inside "github.com"
         cleaned = re.sub(r"\s+", " ", cleaned)
@@ -214,8 +238,10 @@ class FastRouter:
         replies = []
         for step in steps:
             reply = self._run_one(step)
-            if not reply:
-                return " ".join(replies) or None  # Stop at the first failed step (Manager can't redo half a job)
+            if not reply:  # Stop at the first failed step (the Manager can't redo half a job)
+                if not replies:
+                    return None
+                return self._issue_reply(" ".join(replies) + f" But I couldn't do this part: {step}.")
             replies.append(reply)
             time.sleep(0.25)  # Let the browser/window settle before the next shortcut
         return " ".join(replies)
@@ -242,12 +268,13 @@ class FastRouter:
         return reply or None
 
     # ------------------------------------------------------------ handlers: browser & windows
-    @staticmethod
-    def _say(result: dict, success: str | None = None) -> str | None:
+    def _say(self, result: dict, success: str | None = None) -> str | None:
         """Tool result -> spoken reply. Browser-not-open errors are worth saying; other errors go to the Manager."""
         if result["status"] == "success":
             return success or result["message"]
-        return result["message"] if "No Chrome" in result["message"] or "No open tab" in result["message"] else None
+        if "No Chrome" in result["message"] or "No open tab" in result["message"]:
+            return self._issue_reply(result["message"])
+        return None
 
     def _browser(self, action: str, success: str | None = None):
         return self._say(tab_tools.browser_shortcut(action), success)
@@ -278,11 +305,28 @@ class FastRouter:
 
     def _close_tab_by_name(self, name: str, everything: bool = False) -> str | None:
         """Press the tab's own close button (all Chrome windows, no tab flipping); keyboard fallback for Edge etc."""
+        names = [n.strip() for n in re.split(r"\s*(?:,|\band\b|&)\s*", name) if n.strip()]
+        if len(names) > 1:  # "close the gmail, leetcode and github tabs"
+            closed, missing = [], []
+            for each in names:
+                result = chrome_tabs.close_chrome_tab(SITE_NAMES.get(each, each), close_all_matches=True)
+                if result["status"] == "success":
+                    closed.append(each)
+                    continue
+                words = each.split()  # "gmail leetcode" (commas are dropped when speech is cleaned up)
+                hits = [w for w in words if len(words) > 1 and chrome_tabs.close_chrome_tab(SITE_NAMES.get(w, w), close_all_matches=True)["status"] == "success"]
+                closed.extend(hits)
+                missing.extend(w for w in (words if len(words) > 1 else [each]) if w not in hits)
+            if missing:
+                return self._issue_reply(f"Closed {', '.join(closed) or 'nothing'}; couldn't find {', '.join(missing)}.")
+            return f"Closed {', '.join(closed)}."
         result = chrome_tabs.close_chrome_tab(name, close_all_matches=everything)
-        if result["status"] == "success" or result.get("result") == "multiple_matches":
+        if result["status"] == "success":
             return result["message"]
+        if result.get("result") == "multiple_matches":
+            return self._issue_reply(result["message"])
         if result.get("result") == "no_match":
-            return f"There's no {name} tab open."
+            return self._issue_reply(f"There's no {name} tab open.")
         return self._say(tab_tools.close_tab_named(name))
 
     def _close_others(self):
@@ -293,9 +337,18 @@ class FastRouter:
         name = re.sub(r"^(?:the|my)\s+", "", m.group(1)).strip()
         return self._say(tab_tools.switch_to_tab(SITE_NAMES.get(name, name)))
 
+    def _switch_window(self, m):
+        name = next(g for g in m.groups() if g).strip()
+        result = tab_tools.switch_to_window(name)
+        if result["status"] == "success":
+            return result["message"]
+        return self._issue_reply(result["message"])
+
     def _switch_or_open(self, m):
-        """'switch to youtube': go to the open tab, or open the site if it isn't open yet."""
-        name = re.sub(r"\s+(?:website|site|tab|page|app)$", "", m.group(1).strip())
+        """'switch to vs code' -> that app's window; 'switch to youtube' -> that tab, or open the site."""
+        name = re.sub(r"\s+(?:website|site|tab|page|app|window)$", "", m.group(1).strip())
+        if name not in SITES and tab_tools.find_window(name):
+            return tab_tools.switch_to_window(name)["message"]
         result = tab_tools.switch_to_tab(SITE_NAMES.get(name, name))
         if result["status"] == "success":
             return result["message"]
@@ -547,7 +600,11 @@ class FastRouter:
             open_url(SITES[target])
             return f"Opening {SITE_NAMES.get(target, target.title())}."
         app_key = target.replace(" ", "")
-        if app_key in APPROVED_APPS:
+        if app_key in APPROVED_APPS or target in tab_tools.WINDOW_ALIASES:
+            if app_key not in {"settings", "calculator", "calc", "camera", "webcam"} and tab_tools.find_window(target):
+                return tab_tools.switch_to_window(target)["message"]  # Already open: don't start a second copy
+            if app_key not in APPROVED_APPS:
+                return None
             result = open_app(app_key)
             return f"Opening {target}." if result["status"] == "success" else None
         if re.fullmatch(r"[a-z0-9-]+(\.[a-z0-9-]+)*\.[a-z]{2,}", target):

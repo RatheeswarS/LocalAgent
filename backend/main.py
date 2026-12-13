@@ -22,7 +22,7 @@ from backend.skills.skill_loader import SkillLoader
 from backend.tools import email_tools, media_tools
 from backend.tools.browser_tools import BrowserController, get_active_chrome_tab
 from backend.tools.chrome_tabs import close_chrome_tab, close_other_chrome_tabs, list_chrome_tabs, switch_chrome_tab
-from backend.tools.tab_tools import browser_shortcut, type_in_address_bar
+from backend.tools.tab_tools import browser_shortcut, switch_to_window, type_in_address_bar
 from backend.tools.dev_tools import SelfUpgrader, git_commit, git_push, git_status, run_laptop_task
 from backend.tools.file_tools import list_files, read_file, write_file
 from backend.core.command_history import CommandHistory, CountingBrain
@@ -77,6 +77,7 @@ def build_registries(reminders: ReminderStore | None = None, todos: TodoStore | 
     system = ToolRegistry()
     system.register("list_approved_apps", list_approved_apps, "List Windows apps Appu may open.")
     system.register("open_app", open_app, "Open an approved Windows app by friendly name.")
+    system.register("switch_to_window", switch_to_window, "Bring an already-open app window to the front (e.g. 'vs code', 'whatsapp', 'file explorer', or part of its title). Never starts a new app.")
     system.register("close_app", close_app, "Close an approved app (chrome, edge, spotify, discord, whatsapp, telegram, steam, notepad, calculator, paint, camera).", risky=True)
     system.register("open_url", open_url, "Open an http/https URL in the laptop browser.")
     system.register("play_on_youtube", play_on_youtube, "Play the top YouTube video for a search in the user's own Chrome (fast).")
