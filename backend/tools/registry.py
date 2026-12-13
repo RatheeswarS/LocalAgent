@@ -21,9 +21,16 @@ class ToolRegistry:
         func: Callable,
         description: str,
         risky: RiskRule = False,
+        pin: bool = False,
     ) -> None:
-        """Add a tool. `risky` may be a bool or a function(arguments) -> bool."""
-        self._tools[name] = {"func": func, "description": description, "risky": risky}
+        """Add a tool. `risky` may be a bool or a function(arguments) -> bool.
+
+        pin=True: the user must say their PIN (not just "confirm") before it runs. Implies risky.
+        """
+        self._tools[name] = {"func": func, "description": description, "risky": True if pin else risky, "pin": pin}
+
+    def needs_pin(self, name: str) -> bool:
+        return bool(self._tools.get(name, {}).get("pin"))
 
     def has(self, name: str) -> bool:
         return name in self._tools
@@ -53,7 +60,7 @@ class ToolRegistry:
         lines = []
         for name, info in self._tools.items():
             sig = self._signature_text(info["func"])
-            note = " [needs user confirmation]" if info["risky"] is True else ""
+            note = " [needs the user's PIN]" if info.get("pin") else " [needs user confirmation]" if info["risky"] is True else ""
             lines.append(f"- {name}({sig}): {info['description']}{note}")
         return "\n".join(lines)
 

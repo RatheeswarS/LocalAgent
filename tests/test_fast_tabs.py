@@ -122,3 +122,15 @@ def test_compound_with_unknown_step_goes_to_manager(router, calls):
 def test_left_to_manager(router, calls, said):
     assert router.try_handle(said) is None
     assert calls == []
+
+
+@pytest.mark.parametrize("said", ["open camera", "open the camera", "launch the camera app", "open webcam"])
+def test_camera_opens_instantly(router, calls, said):
+    assert router.try_handle(said)
+    assert calls[0] == ("open_app", said.split()[-1] if said.split()[-1] != "app" else "camera")
+
+
+def test_camera_is_approved_and_closable():
+    from backend.tools.system_tools import APPROVED_APPS, CLOSABLE_APPS
+    assert APPROVED_APPS["camera"] == "microsoft.windows.camera:"
+    assert CLOSABLE_APPS["camera"] == ["windowscamera.exe"]

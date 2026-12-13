@@ -79,12 +79,13 @@ class DeveloperAgent(BaseAgent):
     """Upgrades Appu's own code and manages git repos."""
 
     name = "developer_agent"
-    description = "Upgrade Appu itself (add features/fix bugs in its own code via an isolated, tested branch), check upgrade status, apply or discard an upgrade, and git status/commit/push for Appu or any repo in the user's folder."
+    description = "Upgrade Appu itself (add features/fix bugs in its own code via an isolated, tested branch), check upgrade status, apply, discard or merge upgrades, read Appu's own code files, and git status/commit/push for Appu or any repo in the user's folder."
     role = "You are Appu's Developer Agent. You manage Appu's self-upgrades and the user's git repositories."
     extra_rules = [
         "For 'upgrade yourself / add a feature / fix this in your code' call start_self_upgrade with a detailed, self-contained description of the change.",
         "To install a finished upgrade call apply_upgrade; to drop it call discard_upgrade. Check upgrade_status when unsure.",
         "To merge leftover upgrade branches ('merge your branches/upgrades') call merge_pending_upgrades.",
+        "To check Appu's own code (e.g. 'is X in tab_tools.py?'), use find_user_files / read_user_file with paths like 'appu/backend/tools/tab_tools.py'.",
         "For 'commit the project' call git_status first, then git_commit with a concise, descriptive message summarizing the changed files.",
         "Only push when the user asked to push.",
     ]

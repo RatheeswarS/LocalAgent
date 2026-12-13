@@ -5,6 +5,7 @@ import time
 from collections import deque
 
 from backend.agents.base_agent import BaseAgent, ConfirmationRequired, Emit, parse_json_object
+from backend.core.pin import pin_matches, redact_pin
 from backend.core.persona import assistant_name, now_text, persona_prompt, speaking_style, user_title
 
 # Built-in "agents" the Manager handles itself (no tool loop)
@@ -151,6 +152,9 @@ RULES:
             "lock_screen": lambda a: "lock the laptop",
             "start_focus_session": lambda a: f"start a {a.get('minutes', 25)}-minute focus session and close distracting apps",
             "write_file": lambda a: f"overwrite {short(a.get('file_path'), 40)}",
+            "edit_user_file": lambda a: f"change {short(str(a.get('file_path', 'that file')).replace(chr(92), '/').split('/')[-1], 40)}",
+            "write_user_file": lambda a: (f"replace {short(str(a.get('file_path', '')).replace(chr(92), '/').split('/')[-1], 40)}"
+                                          if a.get("overwrite") else f"create {short(str(a.get('file_path', '')).replace(chr(92), '/').split('/')[-1], 40)}"),
             "apply_upgrade": lambda a: "install the upgrade and restart",
             "git_commit": lambda a: f"commit the changes as \"{short(a.get('message'), 50)}\"",
             "git_push": lambda a: "push the changes to GitHub",
@@ -169,20 +173,32 @@ RULES:
 
         if time.time() - pending["created"] > CONFIRMATION_TTL_SECONDS:
             return None  # Expired: treat the message as a brand-new request
+        if pending.get("needs_pin"):
+            if pin_matches(user_request):
+                return self._run_confirmed(user_request, pending, emit)
+            if NO_PATTERN.match(user_request):
+                return self._finish(user_request, f"Cancelled, {user_title()}.", goal="Cancelled action", subtasks=[])
+            # Wrong or missing PIN: cancel (one attempt per request, so the PIN can't be guessed by retrying)
+            answer = f"That wasn't the right PIN, {user_title()}, so I haven't changed anything."
+            return self._finish(user_request, answer, goal="PIN rejected", subtasks=[], status="error")
         if YES_PATTERN.match(user_request):
-            result = pending["registry"].execute(pending["tool"], pending["arguments"], confirmed=True)
-            ok = result.get("status") == "success"
-            answer = result.get("message") or ("Done." if ok else "That didn't work.")
-            if ok:
-                answer = f"Confirmed, {user_title()}. {answer}"
-            emit({"type": "subtask", "id": 1, "agent": pending["agent"], "status": "completed" if ok else "failed"})
-            return self._finish(user_request, answer, goal="Confirmed action", subtasks=[
-                {"id": 1, "agent": pending["agent"], "status": "completed" if ok else "failed", "output": answer}
-            ])
+            return self._run_confirmed(user_request, pending, emit)
         if NO_PATTERN.match(user_request):
             answer = f"Cancelled, {user_title()}."
             return self._finish(user_request, answer, goal="Cancelled action", subtasks=[])
         return None  # Anything else: drop the pending action and handle normally
+
+    def _run_confirmed(self, user_request: str, pending: dict, emit) -> dict:
+        """Run the action the user just approved."""
+        result = pending["registry"].execute(pending["tool"], pending["arguments"], confirmed=True)
+        ok = result.get("status") == "success"
+        answer = result.get("message") or ("Done." if ok else "That didn't work.")
+        if ok:
+            answer = f"Confirmed, {user_title()}. {answer}"
+        emit({"type": "subtask", "id": 1, "agent": pending["agent"], "status": "completed" if ok else "failed"})
+        return self._finish(user_request, answer, goal="Confirmed action", subtasks=[
+            {"id": 1, "agent": pending["agent"], "status": "completed" if ok else "failed", "output": answer}
+        ])
 
     # ---------- built-in agents ----------
 
@@ -233,6 +249,7 @@ RULES:
 
     def _finish(self, user_request: str, answer: str, goal: str | None, subtasks: list[dict],
                 skill_used: str | None = None, status: str = "success") -> dict:
+        user_request = redact_pin(user_request)  # The PIN never goes into conversation context or memory
         self.recent_turns.append((_short(user_request), _short(answer)))
         if self.memory:
             self.memory.log_interaction(user_request, answer)
@@ -260,7 +277,7 @@ RULES:
                         {"id": 1, "agent": "instant", "status": "completed", "output": instant}
                     ])
 
-            print(f"\n[Manager] Planning: {user_request}")
+            print(f"\n[Manager] Planning: {redact_pin(user_request)}")
             notify({"type": "planning"})
             memory_context = self.memory.load_context() if self.memory else ""
             skills_catalog = self.skills.load_catalog() if self.skills else ""
@@ -341,11 +358,15 @@ RULES:
                     "agent": confirmation.agent_name,
                     "description": description,
                     "created": time.time(),
+                    "needs_pin": confirmation.registry.needs_pin(confirmation.tool),
                 }
                 for remaining in subtasks:
                     if remaining["status"] == "pending":
                         remaining["status"] = "skipped"
-                answer = f"Shall I {description}, {user_title()}? Say confirm."
+                if self.pending["needs_pin"]:
+                    answer = f"Shall I {description}, {user_title()}? Say your PIN to confirm."
+                else:
+                    answer = f"Shall I {description}, {user_title()}? Say confirm."
                 notify({"type": "confirm", "message": answer})
                 return self._finish(user_request, answer, plan.get("goal"), subtasks, skill_name if skill_text else None,
                                     status="needs_confirmation")

@@ -19,13 +19,15 @@ from typing import Callable
 import numpy as np
 
 from backend.core.persona import assistant_name, user_title
+from backend.core.pin import redact_pin
 
 SAMPLE_RATE = 16000
 CONVERSATION_SECONDS = 30  # After Appu replies, instructions work without saying "Appu" for this long
 FRAME = 480  # 30 ms
 
 def log(message: str) -> None:
-    print(f"[Voice] {message}", flush=True)
+    from backend.core.pin import redact_pin
+    print(f"[Voice] {redact_pin(message)}", flush=True)
 
 
 CLIP_DIR = Path(__file__).resolve().parent.parent.parent / "logs" / "voice_clips"
@@ -702,7 +704,8 @@ class VoiceDaemon:
             in_follow_up = time.time() < self.follow_up_until
             text = transcribe(model, utterance)
             level = float(np.sqrt(np.mean(utterance ** 2)))
-            save_clip(utterance, text or "silence")
+            if redact_pin(text) == text:  # Never keep a recording of the PIN being spoken
+                save_clip(utterance, text or "silence")
             if not text:
                 log(f"no speech recognised (level {level:.4f})")
                 continue

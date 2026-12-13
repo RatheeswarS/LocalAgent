@@ -15,6 +15,8 @@ APPROVED_APPS = {
     "edge": "msedge",
     "vscode": "code",
     "settings": "ms-settings:",
+    "camera": "microsoft.windows.camera:",
+    "webcam": "microsoft.windows.camera:",
 }
 
 
@@ -25,6 +27,7 @@ CLOSABLE_APPS = {
     "notepad": ["notepad.exe"],
     "calculator": ["calculatorapp.exe", "calc.exe"],
     "paint": ["mspaint.exe"],
+    "camera": ["windowscamera.exe"],
     "spotify": ["spotify.exe"],
     "discord": ["discord.exe"],
     "whatsapp": ["whatsapp.exe", "whatsapp.root.exe"],

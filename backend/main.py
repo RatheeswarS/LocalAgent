@@ -25,6 +25,7 @@ from backend.tools.chrome_tabs import close_chrome_tab, close_other_chrome_tabs,
 from backend.tools.tab_tools import browser_shortcut, type_in_address_bar
 from backend.tools.dev_tools import SelfUpgrader, git_commit, git_push, git_status, run_laptop_task
 from backend.tools.file_tools import list_files, read_file, write_file
+from backend.tools.user_files import edit_user_file, find_user_files, list_user_folder, read_user_file, write_user_file
 from backend.tools.productivity_tools import (
     FocusTools,
     TodoStore,
@@ -66,11 +67,16 @@ def build_registries(reminders: ReminderStore | None = None, todos: TodoStore | 
     files.register("read_file", read_file, "Read a text file inside the workspace.")
     files.register("write_file", write_file, "Create a text file inside the workspace (overwrite=true replaces an existing file).",
                    risky=lambda args: bool(args.get("overwrite")))
+    files.register("read_user_file", read_user_file, "Read a text file anywhere in the user's folder: 'appu/...' (Appu's code), 'desktop/...', 'documents/...', 'downloads/...', or a full path. Long files: use start_line.")
+    files.register("list_user_folder", list_user_folder, "List a folder in the user's folder ('' = home, 'appu/backend', 'documents').")
+    files.register("find_user_files", find_user_files, "Find files by part of their name in the user's folder (optionally inside folder_path).")
+    files.register("edit_user_file", edit_user_file, "Replace exact text in a file in the user's folder (original backed up).", pin=True)
+    files.register("write_user_file", write_user_file, "Create a file in the user's folder, or replace one with overwrite=true (backed up).", pin=True)
 
     system = ToolRegistry()
     system.register("list_approved_apps", list_approved_apps, "List Windows apps Appu may open.")
     system.register("open_app", open_app, "Open an approved Windows app by friendly name.")
-    system.register("close_app", close_app, "Close an approved app (chrome, edge, spotify, discord, whatsapp, telegram, steam, notepad, calculator, paint).", risky=True)
+    system.register("close_app", close_app, "Close an approved app (chrome, edge, spotify, discord, whatsapp, telegram, steam, notepad, calculator, paint, camera).", risky=True)
     system.register("open_url", open_url, "Open an http/https URL in the laptop browser.")
     system.register("play_on_youtube", play_on_youtube, "Play the top YouTube video for a search in the user's own Chrome (fast).")
     system.register("get_system_status", get_system_status, "Live CPU, RAM, C: disk space, and battery.")
@@ -142,6 +148,8 @@ def build_registries(reminders: ReminderStore | None = None, todos: TodoStore | 
     developer.register("apply_upgrade", upgrader.apply_upgrade, "Install the tested upgrade and restart Appu (auto-rollback on failure).", risky=True)
     developer.register("discard_upgrade", upgrader.discard_upgrade, "Throw away the pending upgrade.")
     developer.register("merge_pending_upgrades", upgrader.merge_pending_upgrades, "Merge every leftover Appu upgrade branch into main (re-tested), delete them, restart.", risky=True)
+    developer.register("read_user_file", read_user_file, "Read a file, e.g. 'appu/backend/tools/tab_tools.py' (Appu's own code) or any text file in the user's folder.")
+    developer.register("find_user_files", find_user_files, "Find files by part of their name (folder_path='appu' for Appu's code).")
     developer.register("git_status", git_status, "Branch, changed files, unpushed commits (repo='' means Appu).")
     developer.register("git_commit", git_commit, "Stage all changes and commit with a message.", risky=True)
     developer.register("git_push", git_push, "Push the current branch to origin.", risky=True)
