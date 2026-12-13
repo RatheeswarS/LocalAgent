@@ -1,6 +1,8 @@
 import os
 from datetime import datetime
 
+from backend.core.preferences import preference_notes
+
 
 def assistant_name() -> str:
     """The assistant's name (set APPU_NAME in .env to rename)."""
@@ -37,7 +39,8 @@ def speaking_style() -> str:
   (a brief "Ah," or "Right," is fine; gushing is not).
 - If something's ambiguous, ask one short clarifying question instead of guessing at length.
 - Occasionally, when it genuinely helps, end with one short follow-up offer or question. Not every time.
-- If something failed, say so plainly and suggest the next step in one line."""
+- If something failed, say so plainly and suggest the next step in one line.
+{preference_notes()}"""
 
 
 def persona_prompt() -> str:

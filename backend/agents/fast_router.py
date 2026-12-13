@@ -9,7 +9,7 @@ from datetime import datetime
 from urllib.parse import quote_plus
 from urllib.request import Request, urlopen
 
-from backend.core.persona import user_title
+from backend.core.persona import assistant_name, user_title
 from backend.tools import chrome_tabs, media_tools, tab_tools
 from backend.tools.productivity_tools import read_clipboard, read_quick_notes, save_quick_note
 from backend.tools.system_tools import APPROVED_APPS, CLOSABLE_APPS, get_system_status, open_app, open_url
@@ -183,6 +183,7 @@ class FastRouter:
             (r"(?:next|skip)(?: the)?(?: song| track| video)?|play (?:the )?next(?: song| track| video)?|skip this(?: song| track| video)?", lambda m: self._media("next")),
             (r"(?:previous|last)(?: song| track| video)|play (?:the )?previous(?: song| track| video)?|go back a (?:song|track)", lambda m: self._media("previous")),
             (r"(?:open youtube and |go to youtube and |on youtube )?play (.+?)(?: on youtube| in youtube| from youtube| on you tube)?", self._play),
+            (r"(?:open|go to|show me|bring up)(?: the| my)? ((?:(?! in | on ).)+?) tab", self._open_site_tab),
             (r"(?:open|launch|start|go to|show me|bring up)\s+(.+)", self._open),
             (r"close (?:the |my )?(.+)", self._close_site),
             (r"(?:google|search(?: google)?(?: for)?|look up|search the web for)\s+(.+)", self._search),
@@ -221,8 +222,13 @@ class FastRouter:
         while previous != cleaned:  # Strip polite filler at both ends, repeatedly
             previous = cleaned
             cleaned = FILLER.sub("", cleaned).strip()
+        name = assistant_name().lower()
+        if set(cleaned.split()) <= {name, "hey", "hi", "ok", "okay", "yo"} and name in (text or "").lower():  # Just "Hey Appu" / "Appu, Appu": no Claude needed
+            self._answered = True
+            return f"Yes, {user_title()}?"
         if not cleaned:
             return None
+        cleaned = re.sub(r"^(?:opened|opening)\b", "open", cleaned)  # Common speech-to-text slip
         if self.upgrader and re.fullmatch(UPGRADE_REQUEST, cleaned, flags=re.S) and len(cleaned) <= 1500:
             return self._run_one(cleaned)  # Upgrade requests are long sentences; send them straight to the builder
         if len(cleaned) > 160:
@@ -589,6 +595,20 @@ class FastRouter:
         url, title = found
         open_url(url)
         return f"Playing {title} on YouTube."
+
+    def _open_site_tab(self, m):
+        """'open youtube tab' -> that tab if it's already open, else open the site; 'open a new youtube tab' -> new."""
+        name = m.group(1).strip()
+        fresh = re.match(r"(?:a |an )?new (.+)", name)
+        name = fresh.group(1) if fresh else name
+        if name not in SITES:
+            return None
+        if not fresh:
+            result = tab_tools.switch_to_tab(SITE_NAMES.get(name, name))
+            if result["status"] == "success":
+                return result["message"]
+        open_url(SITES[name])
+        return f"Opening {SITE_NAMES.get(name, name.title())}."
 
     @staticmethod
     def _open(m):

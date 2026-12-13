@@ -1,4 +1,5 @@
 import json
+import os
 from typing import Callable
 
 from backend.core.persona import assistant_name, now_text, user_title
@@ -49,6 +50,9 @@ class BaseAgent:
         rules = [
             "Reply with ONLY a single valid JSON object. No markdown, no extra text.",
             'To run a tool, reply exactly: {"action": "use_tool", "tool": "tool_name", "arguments": {"param": "value"}} (use {} when a tool takes no parameters).',
+            'SPEED: if this tool call is the LAST step and, when it succeeds, there is nothing to tell the user (a plain action: '
+            'open, close, switch, play, set...), add "finish": true to it. The task then ends the moment the tool succeeds, '
+            'with no further turn. Never use "finish" when the user asked for information or you need to check the result.',
             'When the task is complete, reply exactly: {"action": "final_answer", "message": "Clear summary for the user."}',
             "Never guess results or pretend an action happened. Call the tool and report what it actually returned.",
             "If a tool result has status 'error', either fix the arguments and retry once, or explain the problem in your final_answer.",
@@ -72,6 +76,9 @@ class BaseAgent:
         notify = emit or (lambda event: None)
         system_prompt = self.build_system_prompt()
         history: list[str] = []
+        self.last_trace: list[dict] = []  # Every tool call and how it went: the Learner turns these into recipes
+        model = os.getenv("APPU_AGENT_MODEL", "").strip()
+        options = {"model": model} if model else {}
 
         for step in range(1, self.max_steps + 1):
             prompt = f"User request: {user_request}\n"
@@ -81,7 +88,7 @@ class BaseAgent:
 
             print(f"[{self.name} step {step}] thinking...")
             notify({"type": "thinking", "agent": self.name, "step": step})
-            response = self.brain.ask(prompt, system_prompt=system_prompt)
+            response = self.brain.ask(prompt, system_prompt=system_prompt, **options)
 
             if response["status"] != "success":
                 return f"Brain error: {response['message']}"
@@ -109,7 +116,10 @@ class BaseAgent:
             if result.get("status") == "needs_confirmation":
                 raise ConfirmationRequired(self.name, self.registry, tool_name, arguments)
 
+            self.last_trace.append({"tool": tool_name, "arguments": arguments, "status": result.get("status")})
             notify({"type": "tool_result", "agent": self.name, "step": step, "tool": tool_name, "status": result.get("status")})
+            if decision.get("finish") is True and result.get("status") == "success":
+                return "[done]"  # A plain action that worked: no need to ask the brain to say so
             result_text = json.dumps(result, ensure_ascii=False, default=str)
             if len(result_text) > MAX_RESULT_CHARS:
                 result_text = result_text[:MAX_RESULT_CHARS] + "...(truncated)"

@@ -19,6 +19,7 @@ from typing import Callable
 import numpy as np
 
 from backend.core.persona import assistant_name, user_title
+from backend.core import preferences
 from backend.core.pin import redact_pin, spoken_digits
 
 SAMPLE_RATE = 16000
@@ -95,11 +96,13 @@ def transcribe(model, audio: np.ndarray, prompt: str | None = "", hotwords: bool
     prompt="" biases toward the wake word; prompt=None disables the bias (used while Appu is talking,
     so its own voice isn't misheard as "Hey Appu").
     """
+    prefs = preferences.shared()
     segments, _info = model.transcribe(
         normalize(audio), language="en", beam_size=5,
-        initial_prompt=f"Hey {assistant_name()}." if prompt == "" else prompt,
+        # Names the user tends to say (learned from past commands) bias recognition towards them
+        initial_prompt=prefs.stt_prompt(f"Hey {assistant_name()}.") if prompt == "" else prompt,
         condition_on_previous_text=False, without_timestamps=True,
-        **({"hotwords": assistant_name()} if hotwords else {}),
+        **({"hotwords": " ".join([assistant_name(), *prefs.vocabulary()[:10]])} if hotwords else {}),
     )
     kept = [s.text for s in segments if not (s.no_speech_prob > 0.6 and s.avg_logprob < -1.0)]
     return " ".join(kept).strip()
@@ -384,7 +387,8 @@ class Speaker:
         import edge_tts
 
         path = Path(tempfile.gettempdir()) / f"appu_tts_{threading.get_ident()}.mp3"
-        asyncio.run(edge_tts.Communicate(text, self.voice, rate="+4%").save(str(path)))
+        prefs = preferences.shared()  # "Speak slower" / "use a female voice" apply from the next sentence
+        asyncio.run(edge_tts.Communicate(text, prefs.tts_voice(self.voice), rate=prefs.tts_rate()).save(str(path)))
         if should_stop():
             path.unlink(missing_ok=True)
             return

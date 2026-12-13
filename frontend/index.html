@@ -1424,11 +1424,12 @@
 
     /* ---------- Recent commands: what ran instantly vs. what needed the Claude brain ---------- */
     let commandFilter = "all", lastHistory = [];
-    function routeOf(item) { return item.used_claude ? "claude" : item.route === "instant" ? "instant" : "local"; }
+    function routeOf(item) { return item.used_claude ? "claude" : (item.route === "instant" || item.route === "learned") ? "instant" : "local"; }
     function routeLabel(item) {
       if (item.claude_code) return "Claude Code";
       if (item.used_claude) return `Claude brain ×${item.brain_calls}`;
       if (item.route === "instant") return "Instant · no Claude";
+      if (item.route === "learned") return "Learned · no Claude";
       if (item.route === "confirmation") return "Confirmation · no Claude";
       return "Local · no Claude";
     }

@@ -59,5 +59,5 @@ class CommandHistory:
             items = list(self._items)
         counts = {"instant": 0, "claude": 0, "local": 0}
         for item in items:
-            counts["claude" if item.get("used_claude") else "instant" if item.get("route") == "instant" else "local"] += 1
+            counts["claude" if item.get("used_claude") else "instant" if item.get("route") in {"instant", "learned"} else "local"] += 1
         return {"total": len(items), **counts}

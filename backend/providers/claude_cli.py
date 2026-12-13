@@ -1,4 +1,5 @@
 import json
+import os
 import shutil
 import subprocess
 import tempfile
@@ -15,8 +16,16 @@ class ClaudeCLIProvider:
                 "Could not find the 'claude' CLI. Make sure Claude Code is installed."
             )
 
-    def ask(self, prompt: str, system_prompt: str | None = None) -> dict:
-        """Send a prompt via stdin (safe for multi-line text on Windows) and return a clean dict."""
+    # Appu only needs a bare text answer. Skip everything Claude Code would otherwise load for each call
+    # (user hooks, MCP servers, skills, CLAUDE.md files): about half the hidden tokens of every request.
+    LEAN_FLAGS = ["--strict-mcp-config", "--disable-slash-commands", "--setting-sources", ""]
+    WORK_DIR = Path(tempfile.gettempdir()) / "appu_brain"  # Neutral folder: no project CLAUDE.md is picked up
+
+    def ask(self, prompt: str, system_prompt: str | None = None, model: str | None = None) -> dict:
+        """Send a prompt via stdin (safe for multi-line text on Windows) and return a clean dict.
+
+        model: e.g. 'haiku' or 'sonnet'; defaults to APPU_MODEL from .env, else Claude Code's default.
+        """
         command = [
             self.claude_path,
             "-p",
@@ -25,7 +34,12 @@ class ClaudeCLIProvider:
             "--tools",
             "",
             "--no-session-persistence",
+            *self.LEAN_FLAGS,
         ]
+        model = (model or os.getenv("APPU_MODEL", "")).strip()
+        if model:
+            command.extend(["--model", model])
+        self.WORK_DIR.mkdir(parents=True, exist_ok=True)
 
         temp_path = None
         try:
@@ -45,6 +59,7 @@ class ClaudeCLIProvider:
                 text=True,
                 encoding="utf-8",
                 timeout=60,
+                cwd=self.WORK_DIR,
             )
         except subprocess.TimeoutExpired:
             return {"status": "error", "message": "Claude timed out after 60 seconds."}

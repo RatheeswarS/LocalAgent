@@ -6,6 +6,7 @@ from collections import deque
 
 from backend.agents.base_agent import BaseAgent, ConfirmationRequired, Emit, parse_json_object
 from backend.core.command_history import CLAUDE_CODE_TOOLS
+from backend.core.learner import is_noise
 from backend.core.pin import pin_matches, redact_pin
 from backend.core.persona import assistant_name, now_text, persona_prompt, speaking_style, user_title
 
@@ -49,8 +50,9 @@ class ManagerAgent:
     """Central orchestrator: plans, routes to agents, gates risky actions, and remembers context."""
 
     def __init__(self, brain, agents: dict[str, BaseAgent], memory=None, skills=None, context_turns: int = 6,
-                 fast_router=None, history=None):
+                 fast_router=None, history=None, learner=None):
         self.brain = brain
+        self.learner = learner  # Learner: replays what Claude worked out before, and remembers preferences
         self.history = history  # CommandHistory: what was asked and whether Claude was needed
         self.agents = agents
         self.memory = memory
@@ -277,7 +279,7 @@ RULES:
         started = time.time()
         calls_before = getattr(self.brain, "calls", 0)
         pending_tool = (self.pending or {}).get("tool")
-        report = self._process(user_request, emit)
+        report = self._process(user_request, emit, source)
         if self.history is not None:
             try:
                 self._record(user_request, report, source, started, getattr(self.brain, "calls", 0) - calls_before, pending_tool)
@@ -292,8 +294,10 @@ RULES:
         tools = {pending_tool} if goal == "Confirmed action" and pending_tool else set()
         started_build = goal == "Instant command" and getattr(self.fast_router, "started_claude_code", False)
         claude_code = bool(tools & CLAUDE_CODE_TOOLS) or started_build
-        if goal == "Instant command":
+        if goal in {"Instant command", "Local reply"}:
             route = "instant"
+        elif goal == "Learned command":
+            route = "learned"
         elif goal in {"Confirmed action", "Cancelled action", "PIN rejected"}:
             route = "confirmation"
         else:
@@ -311,22 +315,48 @@ RULES:
             "seconds": round(time.time() - started, 1),
         })
 
-    def _process(self, user_request: str, emit: Emit = None) -> dict:
-        """Plan with memory + skills + conversation context, run subtasks, and reply."""
+    def registries(self) -> dict:
+        return {name: agent.registry for name, agent in self.agents.items()}
+
+    def _local(self, user_request: str, answer: str, goal: str, notify, quiet: bool = False) -> dict:
+        notify({"type": "subtask", "id": 1, "agent": "instant", "status": "completed"})
+        return self._finish(user_request, answer, goal, [
+            {"id": 1, "agent": "instant", "status": "completed", "output": answer}
+        ], quiet=quiet)
+
+    def _process(self, user_request: str, emit: Emit = None, source: str = "chat") -> dict:
+        """Answer locally when possible (instant rules, learned recipes); otherwise plan with the Claude brain."""
         notify = emit or (lambda event: None)
         with self._lock:  # One request at a time: agents share the brain and the laptop
             confirmed = self._handle_pending(user_request, notify)
             if confirmed:
                 return confirmed
 
-            if self.fast_router:  # Instant local commands: no AI round-trip
-                instant = self.fast_router.try_handle(user_request)
-                if instant:
-                    notify({"type": "subtask", "id": 1, "agent": "instant", "status": "completed"})
-                    return self._finish(user_request, instant, "Instant command", [
-                        {"id": 1, "agent": "instant", "status": "completed", "output": instant}
-                    ], quiet=getattr(self.fast_router, "last_quiet", False))
+            request = user_request  # May be rewritten by a shortcut the user taught ("good night" -> ...)
+            if self.learner:
+                meta = self.learner.handle_meta(user_request)
+                if meta:
+                    return self._local(user_request, meta[0], "Local reply", notify, quiet=meta[1])
+                alias = self.learner.resolve_alias(user_request)
+                if alias:
+                    print(f"[Learner] shortcut: {user_request!r} -> {alias!r}")
+                    request = alias
 
+            if self.fast_router:  # Instant local commands: no AI round-trip
+                instant = self.fast_router.try_handle(request)
+                if instant:
+                    return self._local(user_request, instant, "Instant command", notify,
+                                       quiet=getattr(self.fast_router, "last_quiet", False))
+
+            if self.learner:  # Something Claude already worked out once: replay it with no AI call
+                replayed = self.learner.replay(request, self.registries())
+                if replayed:
+                    return self._local(user_request, replayed, "Learned command", notify, quiet=True)
+
+            if source == "voice" and is_noise(request):  # Speech-recognition junk: not worth a Claude call
+                return self._local(user_request, f"Sorry, {user_title()}, I didn't catch that.", "Local reply", notify)
+
+            user_request = request
             print(f"\n[Manager] Planning: {redact_pin(user_request)}")
             notify({"type": "planning"})
             memory_context = self.memory.load_context() if self.memory else ""
@@ -349,6 +379,7 @@ RULES:
 
             convo = self.conversation_block()
             completed_results: list[str] = []
+            traces: list[tuple[str, list[dict]]] = []  # Tool calls per agent, for the Learner
             confirmation: ConfirmationRequired | None = None
 
             for subtask in subtasks:
@@ -370,6 +401,7 @@ RULES:
                 if agent_name in self.agents:
                     try:
                         output = self.agents[agent_name].run(full_instruction, emit=notify)
+                        traces.append((agent_name, list(getattr(self.agents[agent_name], "last_trace", None) or [])))
                     except ConfirmationRequired as request:
                         confirmation = request
                         output = "Waiting for user confirmation."
@@ -430,11 +462,23 @@ RULES:
                 notify({"type": "synthesizing"})
                 final_answer = self.synthesize(user_request, ran)
             quiet = is_done_marker(final_answer) and all(s["status"] == "completed" for s in ran)
+            if self.learner and traces:
+                self._learn(user_request, ran, traces, quiet and not skill_text)
             if is_done_marker(final_answer):
                 final_answer = "Done."
 
             return self._finish(user_request, final_answer, plan.get("goal"), subtasks,
                                 skill_name if skill_text else None, quiet=quiet)
+
+
+    def _learn(self, user_request: str, ran: list[dict], traces: list, replayable: bool) -> None:
+        """Teach the Learner from what Claude just did. Learning must never break a reply."""
+        try:
+            self.learner.learn_vocabulary(traces)
+            if replayable and all(s.get("agent") in self.agents for s in ran):
+                self.learner.learn(user_request, traces, self.registries())
+        except Exception as error:
+            print(f"[Learner] could not learn: {error}")
 
 
 if __name__ == "__main__":

@@ -38,6 +38,7 @@ def test_markdown_removed_before_speaking():
 
 def test_stop_speaking_drops_queue():
     daemon = VoiceDaemon(handle_command=lambda c: {}, show_orb=False)
+    daemon.sleeping = False  # The real voice_state.json may say Appu is asleep, which silences say()
     daemon.say("one")
     daemon.say("two")
     assert daemon.stop_speaking() is True

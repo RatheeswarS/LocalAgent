@@ -26,6 +26,7 @@ from backend.tools.tab_tools import browser_shortcut, switch_to_window, type_in_
 from backend.tools.dev_tools import SelfUpgrader, git_commit, git_push, git_status, run_laptop_task
 from backend.tools.file_tools import list_files, read_file, write_file
 from backend.core.command_history import CommandHistory, CountingBrain
+from backend.core.learner import Learner
 from backend.tools.user_files import edit_user_file, find_user_files, list_user_folder, read_user_file, write_user_file
 from backend.tools.productivity_tools import (
     FocusTools,
@@ -188,7 +189,7 @@ def build_appu(reminders: ReminderStore | None = None, todos: TodoStore | None =
     agents = {cls.name: cls(brain=brain, registry=registries[cls.name]) for cls in agent_classes}
     return ManagerAgent(brain=brain, agents=agents, memory=MemoryStore(), skills=SkillLoader(),
                         fast_router=FastRouter(reminders=reminders, show_screen=show_screen, todos=todos, upgrader=upgrader),
-                        history=CommandHistory())
+                        history=CommandHistory(), learner=Learner())
 
 
 def main():
