@@ -22,7 +22,7 @@ from backend.skills.skill_loader import SkillLoader
 from backend.tools import email_tools, media_tools
 from backend.tools.browser_tools import BrowserController, get_active_chrome_tab
 from backend.tools.chrome_tabs import close_chrome_tab, close_other_chrome_tabs, list_chrome_tabs, switch_chrome_tab
-from backend.tools.tab_tools import browser_shortcut
+from backend.tools.tab_tools import browser_shortcut, type_in_address_bar
 from backend.tools.dev_tools import SelfUpgrader, git_commit, git_push, git_status, run_laptop_task
 from backend.tools.file_tools import list_files, read_file, write_file
 from backend.tools.productivity_tools import (
@@ -118,6 +118,7 @@ def build_registries(reminders: ReminderStore | None = None, todos: TodoStore | 
     web_browser.register("close_chrome_tab", close_chrome_tab, "Close a tab in the user's own Chrome: title_query='' closes the current tab; otherwise the tab whose title contains it. close_all_matches=true closes every match.")
     web_browser.register("close_other_chrome_tabs", close_other_chrome_tabs, "Close every tab in the front Chrome window except the current one.", risky=True)
     web_browser.register("chrome_shortcut", browser_shortcut, "Keyboard action in the user's own Chrome: new_tab, reopen_tab, next_tab, previous_tab, back, forward, reload, zoom_in, zoom_out, zoom_reset, fullscreen, scroll_down, scroll_up, top, bottom, new_window, incognito, history, downloads, bookmark.")
+    web_browser.register("type_in_address_bar", type_in_address_bar, "Type a web address (or search words) into the address bar of the user's own Chrome/Edge and press Enter; current tab unless new_tab=true. javascript:/file:/data: refused.")
     web_browser.register("browser_open", browser.browser_open, "Open a website in Appu's Chrome window.")
     web_browser.register("youtube_search", browser.youtube_search, "Search YouTube; returns top videos.")
     web_browser.register("youtube_play", browser.youtube_play, "Play a video by URL or by search words (top result).")

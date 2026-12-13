@@ -86,6 +86,7 @@ class FastRouter:
         self.upgrader = upgrader
         self.show_screen = show_screen
         self.orb_control = None  # Set by the server once the desktop voice/orb is running
+        self._raw = ""  # Original text of the current command (before lowercasing)
         self.rules = [
             (r"(?:hi|hello|hey there|good (?:morning|afternoon|evening))", self._greet),
             (r"(?:thanks|thank you|thank you so much|cheers)", lambda m: f"Always a pleasure, {user_title()}."),
@@ -112,6 +113,14 @@ class FastRouter:
             (r"(?:discard|cancel|drop|throw away|delete)(?: the| that| my)? (?:upgrade|update)", self._discard_upgrade),
             (r"(?:how'?s|how is|what'?s|status of|check)(?: the| my| your)? (?:upgrade|update)(?: going| status| doing)?|upgrade status|is the upgrade (?:ready|done)",
              self._upgrade_status),
+            # ----- type an address into the user's own browser address bar -----
+            (r"(?:type|enter|put|paste|write)(?: in)? (?:the )?(?:address |url |web address |website |link )?(.+?) "
+             r"(?:in|into|on) (?:the |my )?(?:chrome |browser )?(?:address|url|search|location|omni) ?(?:bar|box)"
+             r"(?: (?:in|of) (?:a )?(new) tab)?", self._address_bar),
+            (r"(?:type|enter) (?:the |this )?(?:web )?(?:address|url|link):? (.+)", self._address_bar),
+            (r"(?:go to|open|navigate to|load|visit) (.+?) (?:in|on) (?:this|the current|the same|current|same|my current) (?:tab|page)",
+             self._address_bar),
+            (r"navigate (?:this tab )?to (\S+\.\S+)", self._address_bar),
             # ----- browser tabs (the user's own Chrome/Edge) -----
             (r"(?:open |start |create )?(?:a )?(?:new|blank|empty) tab|open (?:a|another) tab", lambda m: self._browser("new_tab", "New tab open.")),
             (r"close (?:this|the|my|current|the current|that|active|the active) tab|close tab|close it|close this page|close the page",
@@ -180,6 +189,7 @@ class FastRouter:
 
     # ------------------------------------------------------------ entry point
     def try_handle(self, text: str) -> str | None:
+        self._raw = re.sub(r"\s+", " ", text or "")
         cleaned = re.sub(r"[?!,]+|\.(?=\s|$)", " ", (text or "").lower()).strip()  # keep dots inside "github.com"
         cleaned = re.sub(r"\s+", " ", cleaned)
         previous = None
@@ -240,6 +250,21 @@ class FastRouter:
 
     def _browser(self, action: str, success: str | None = None):
         return self._say(tab_tools.browser_shortcut(action), success)
+
+    def _address_bar(self, m):
+        """'type github.com in the address bar' -> type it into the user's own browser and press Enter."""
+        target = re.sub(r"^(?:the|my)\s+", "", m.group(1).strip())
+        target = re.sub(r"\s+(?:website|site|page)$", "", target).strip()
+        new_tab = m.lastindex is not None and m.lastindex >= 2 and bool(m.group(2))
+        if target in SITES:
+            target = SITES[target]
+        else:  # Commands are lowercased and lose '?' etc.; recover the user's original text (URL paths are case-sensitive)
+            loose = r"[\s?!,]+".join(re.escape(part) for part in target.split(" "))
+            original = re.search(loose, self._raw, re.IGNORECASE)
+            if original:
+                target = original.group(0)
+        result = tab_tools.type_in_address_bar(target, new_tab=new_tab)
+        return result["message"] if result["status"] == "success" or "can't be typed" in result["message"] else self._say(result)
 
     def _close_named_tab(self, m):
         everything = bool(re.match(r"close (?:the |my )?all\b", m.group(0)))
