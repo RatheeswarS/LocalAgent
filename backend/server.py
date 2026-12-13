@@ -94,7 +94,7 @@ def start_voice() -> None:
 
     def speak_alert(item: dict) -> None:
         if item.get("speak") and item.get("level") in {"reminder", "warning"}:
-            voice.say(f"{item['title']}. {item['message']}")
+            voice.say(f"{item['title']}. {item['message']}", alert=True)
 
     hub.subscribe(speak_alert)
 
@@ -282,6 +282,16 @@ def voice_stop(x_appu_pin: str | None = Header(default=None)):
     if not voice:
         return {"status": "success", "stopped": False, "message": "Desktop voice is off."}
     return {"status": "success", "stopped": voice.stop_speaking()}
+
+
+@app.post("/voice/sleep")
+def voice_sleep(sleeping: bool = Query(default=True), x_appu_pin: str | None = Header(default=None)):
+    """Put the desktop voice to sleep (ignores everything until 'wake up, Appu') or wake it."""
+    verify_pin(x_appu_pin)
+    if not voice:
+        return {"status": "success", "sleeping": False, "message": "Desktop voice is off."}
+    voice.set_sleeping(sleeping)
+    return {"status": "success", "sleeping": voice.sleeping}
 
 
 @app.get("/files/list")

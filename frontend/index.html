@@ -774,6 +774,13 @@
     micBtn.addEventListener("click", startPushToTalk);
     /* Reactor tap: stop Appu talking (browser and laptop voice); otherwise talk. */
     let desktopSpeaking = false;
+    let desktopSleeping = false;
+    $("desktop-voice").addEventListener("click", async () => {
+      try {
+        await fetch(`/voice/sleep?sleeping=${!desktopSleeping}`, { method: "POST", headers: { "X-Appu-Pin": getPin() } });
+      } catch { /* laptop unreachable */ }
+      refreshStatus();
+    });
     async function stopAllSpeech() {
       stopSpeaking();
       desktopSpeaking = false;
@@ -1371,7 +1378,12 @@
           clearTimeout(refreshStatus.soon);
           refreshStatus.soon = setTimeout(refreshStatus, 2000);
         }
-        $("desktop-voice").textContent = dv.state === "off" ? "Desktop voice off" : dv.error ? `Desktop voice: ${dv.error}` : `Desktop voice: ${dv.muted ? "muted" : dv.state} · say "${assistantName}, ..."`;
+        desktopSleeping = Boolean(dv.sleeping);
+        const voiceLine = $("desktop-voice");
+        voiceLine.textContent = dv.state === "off" ? "Desktop voice off" : dv.error ? `Desktop voice: ${dv.error}`
+          : dv.sleeping ? `Desktop voice: asleep · say "wake up, ${assistantName}" or tap here`
+          : `Desktop voice: ${dv.muted ? "muted" : dv.state} · say "${assistantName}, ..." · tap here to make it go silent`;
+        voiceLine.style.cursor = dv.state === "off" ? "" : "pointer";
         $("todo-count").textContent = s.open_todos ? `${s.open_todos} open todo${s.open_todos === 1 ? "" : "s"}` : "Todo list clear.";
       } catch {
         statusDot.classList.add("offline");

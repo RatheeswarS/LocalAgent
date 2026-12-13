@@ -19,10 +19,10 @@ from typing import Callable
 import numpy as np
 
 from backend.core.persona import assistant_name, user_title
-from backend.core.pin import redact_pin
+from backend.core.pin import redact_pin, spoken_digits
 
 SAMPLE_RATE = 16000
-CONVERSATION_SECONDS = 30  # After Appu replies, instructions work without saying "Appu" for this long
+CONVERSATION_SECONDS = 15  # After Appu replies, instructions work without saying "Appu" for this long
 FRAME = 480  # 30 ms
 
 def log(message: str) -> None:
@@ -119,7 +119,7 @@ COMMAND_START = re.compile(
     r"reload|minimi[sz]e|maximi[sz]e|lock|copy|paste|type|write|save|create|list|give|bring|move|jump|full|"
     r"increase|decrease|lower|raise|louder|quieter|yes|yeah|yep|no|nope|confirm|confirmed|cancel|i confirm|"
     r"go back|back|forward|enough|shut|quiet|tab|new tab|reopen|restore|navigate|download|upload|explain|summari[sz]e|"
-    r"translate|define|let's|let me|help|i want|i need|i'd like|i wanna|can|could|would|will)\b"
+    r"translate|define|restart|reboot|upgrade|update|install|fix|remember|always|never|don't|be|wake|sleep|focus|let's|let me|help|i want|i need|i'd like|i wanna|can|could|would|will)\b"
 )
 
 
@@ -175,6 +175,69 @@ def find_wake(transcript: str, name: str | None = None) -> tuple[str | None, str
         if is_command_like(command):
             return "weak", command
     return None, ""
+
+
+SLEEP_PATTERN = re.compile(
+    r"^(?:(?:please|ok|okay|now|just|can you|could you)\s+)*(?:be silent|go silent|silent mode|stay silent|be quiet now|"
+    r"go to sleep|sleep|sleep mode|go sleep|stop listening|don'?t listen|stop taking (?:my )?commands|take a break|"
+    r"mute yourself|shush|leave me alone|do not disturb|don'?t disturb me|that'?s all for now|go quiet)"
+    r"(?:\s+(?:now|for now|please|for a while))*$"
+)
+WAKE_UP_PATTERN = re.compile(r"\b(?:wake up|wakey|get up|start listening|i'?m back|come back|you can listen|listen again)\b")
+OUTRO_HALLUCINATIONS = re.compile(r"^(?:thanks? (?:you )?for watching|see you (?:next time|in the next)|please subscribe|"
+                                  r"i'?ll see you next time|thank you(?: very much)?(?: for watching)?|bye(?: bye)?)\b")
+
+
+def is_sleep_command(command: str) -> bool:
+    return bool(SLEEP_PATTERN.match(_normalize(command)))
+
+
+def is_wake_up(transcript: str, name: str | None = None) -> bool:
+    """'Wake up, Appu' / 'Appu, wake up' / 'hey Appu, start listening'. Needs the name, so TV can't wake it."""
+    heard = _normalize(transcript)
+    if not WAKE_UP_PATTERN.search(heard):
+        return False
+    variants = list(dict.fromkeys(([_normalize(name)] if name else []) + WAKE_VARIANTS))
+    return any(re.search(rf"\b{re.escape(v)}\b", heard) for v in variants)
+
+
+def strip_wake_words(command: str, name: str | None = None) -> str:
+    """'hey appu hey appu' -> '', 'appu open youtube' -> 'open youtube' (Whisper often repeats the name)."""
+    previous = None
+    while command and previous != command:
+        previous = command
+        strength, rest = find_wake(command, name)
+        if strength == "strong":
+            command = rest
+    return command.strip(" ,.")
+
+
+def is_hallucination(text: str) -> bool:
+    """Whisper's typical inventions on background audio: the same sentence over and over, video outros."""
+    heard = _normalize(text)
+    if not heard:
+        return True
+    if OUTRO_HALLUCINATIONS.match(heard):
+        return True
+    sentences = [x.strip().lower() for x in re.split(r"[.!?]+", text) if x.strip()]
+    if len(sentences) >= 3 and max(sentences.count(x) for x in sentences) * 2 >= len(sentences):
+        return True
+    words = heard.split()
+    if len(words) >= 8:  # "i'll be at the end of the video i will be at the end of the video ..."
+        words = words[:60]
+        for size in range(4, len(words) // 2 + 1):  # Any phrase of 4+ words said twice in a row
+            for start in range(0, len(words) - 2 * size + 1):
+                if words[start:start + size] == words[start + size:start + 2 * size]:
+                    return True
+    return False
+
+
+def word_overlap(first: str, second: str) -> float:
+    """Share of the second transcript's words that the first one also heard (loose: first 4 letters)."""
+    stem = lambda w: w[:4]
+    a = {stem(w) for w in _normalize(first).split()}
+    b = [stem(w) for w in _normalize(second).split() if len(w) > 2]
+    return sum(w in a for w in b) / len(b) if b else 0.0
 
 
 def match_wake(transcript: str, name: str | None = None) -> tuple[bool, str]:
@@ -285,6 +348,16 @@ def chime() -> None:
         pass
 
 
+def tones(*notes: tuple[int, int]) -> None:
+    """Soft non-verbal cue (sleep / wake) so Appu doesn't have to talk."""
+    try:
+        import winsound
+        for freq, ms in notes:
+            winsound.Beep(freq, ms)
+    except Exception:
+        pass
+
+
 class Speaker:
     """Neural voice via edge-tts (needs internet), falling back to the offline Windows voice.
 
@@ -362,14 +435,15 @@ class Orb:
     """
 
     COLORS = {"idle": "#1fb5d6", "listening": "#ff5c6c", "thinking": "#3ee0ff", "speaking": "#7ff7ff",
-              "muted": "#4a5868", "loading": "#ffb547"}
+              "muted": "#4a5868", "loading": "#ffb547", "sleeping": "#2a3b52"}
     SIZE = 84
     POSITION_FILE = Path(__file__).resolve().parent.parent.parent / "database" / "orb.json"
 
     def __init__(self, on_click: Callable[[], None], on_toggle_mute: Callable[[], None],
-                 on_stop: Callable[[], None] = lambda: None):
+                 on_stop: Callable[[], None] = lambda: None, on_toggle_sleep: Callable[[], None] = lambda: None):
         self.state = "loading"
         self.on_click, self.on_toggle_mute, self.on_stop = on_click, on_toggle_mute, on_stop
+        self.on_toggle_sleep = on_toggle_sleep
         self.visible = True
         self._reset_requested = False
         threading.Thread(target=self._run, name="appu-orb", daemon=True).start()
@@ -438,6 +512,8 @@ class Orb:
                 self._save_position(root.winfo_x(), root.winfo_y())
             elif self.state == "speaking":
                 self.on_stop()
+            elif self.state == "sleeping":
+                self.on_toggle_sleep()  # Click a sleeping orb to wake Appu
             else:
                 self.on_click()
 
@@ -445,6 +521,7 @@ class Orb:
         menu.add_command(label="Talk now", command=self.on_click)
         menu.add_command(label="Stop talking  (Ctrl+Shift+Space)", command=self.on_stop)
         menu.add_command(label="Mute / unmute mic", command=self.on_toggle_mute)
+        menu.add_command(label="Sleep / wake up  (say 'be silent' / 'wake up, Appu')", command=self.on_toggle_sleep)
         menu.add_separator()
         menu.add_command(label="Reset position", command=self.reset_position)
         menu.add_command(label="Hide orb (say 'Appu, show the orb')", command=lambda: self.set_visible(False))
@@ -477,7 +554,7 @@ class Orb:
             tick["t"] += 0.12
             state = self.state
             color = self.COLORS.get(state, "#1fb5d6")
-            speed = {"thinking": 3.0, "listening": 2.2, "speaking": 4.0}.get(state, 1.0)
+            speed = {"thinking": 3.0, "listening": 2.2, "speaking": 4.0, "sleeping": 0.35}.get(state, 1.0)
             pulse = (np.sin(tick["t"] * speed) + 1) / 2
             canvas.delete("all")
             c = size / 2
@@ -530,6 +607,7 @@ class VoiceDaemon:
         self.show_orb = show_orb
         self.state = "loading"
         self.muted = False
+        self.sleeping = self._load_sleeping()
         self.follow_up_until = 0.0
         self.conversation_until = 0.0  # After a reply: instructions are accepted without the wake word
         self._follow_up_after_speech = 0.0
@@ -548,8 +626,9 @@ class VoiceDaemon:
     # ----- public -----
     def start(self):
         if self.show_orb and os.name == "nt":
-            self.orb = Orb(on_click=self.listen_now, on_toggle_mute=self.toggle_mute, on_stop=self.stop_speaking)
-        threading.Thread(target=watch_stop_hotkey, args=(self.stop_speaking,), name="appu-stop-hotkey", daemon=True).start()
+            self.orb = Orb(on_click=self.listen_now, on_toggle_mute=self.toggle_mute, on_stop=self.stop_speaking,
+                           on_toggle_sleep=lambda: self.set_sleeping(not self.sleeping))
+        threading.Thread(target=watch_stop_hotkey, args=(self._hotkey,), name="appu-stop-hotkey", daemon=True).start()
         threading.Thread(target=self._speech_worker, name="appu-tts", daemon=True).start()
         threading.Thread(target=self._main, name="appu-voice", daemon=True).start()
         threading.Thread(target=self._command_worker, name="appu-voice-commands", daemon=True).start()
@@ -557,9 +636,9 @@ class VoiceDaemon:
     def stop(self):
         self._stop.set()
 
-    def say(self, text: str, limit: int = 600):
-        """Queue text to be spoken (used for replies and proactive alerts)."""
-        if text:
+    def say(self, text: str, limit: int = 600, alert: bool = False):
+        """Queue text to be spoken. While asleep only alerts (reminders) are spoken, never replies."""
+        if text and (alert or not self.sleeping):
             self._speech_queue.put((self._speech_epoch, text, limit))
 
     def stop_speaking(self) -> bool:
@@ -575,6 +654,43 @@ class VoiceDaemon:
         if was_speaking:
             log("speech stopped by user")
         return was_speaking
+
+    # ----- sleep mode: "be silent" ... "wake up, Appu" -----
+    STATE_FILE = Path(__file__).resolve().parent.parent.parent / "database" / "voice_state.json"
+
+    def _load_sleeping(self) -> bool:
+        import json
+        try:
+            return bool(json.loads(self.STATE_FILE.read_text(encoding="utf-8")).get("sleeping"))
+        except (OSError, ValueError):
+            return False
+
+    def set_sleeping(self, sleeping: bool) -> None:
+        """Asleep: no speaking, no commands, no follow-ups; only 'wake up, Appu' (or the orb / hotkey) wakes it."""
+        import json
+        if sleeping == self.sleeping:
+            return
+        if sleeping:
+            self.stop_speaking()
+            self._unsaid = ""
+            self.follow_up_until = self.conversation_until = 0.0
+        self.sleeping = sleeping
+        try:
+            self.STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+            self.STATE_FILE.write_text(json.dumps({"sleeping": sleeping}), encoding="utf-8")
+        except OSError:
+            pass
+        log("going silent. Say 'wake up, Appu' to wake me." if sleeping else "awake and listening.")
+        self._set_state("sleeping" if sleeping else ("muted" if self.muted else "idle"))
+        threading.Thread(target=tones, args=((660, 90), (440, 140)) if sleeping else ((523, 70), (784, 110)),
+                         daemon=True).start()
+
+    def _hotkey(self):
+        """Ctrl+Shift+Space: wake Appu if it's asleep, otherwise stop it talking."""
+        if self.sleeping:
+            self.set_sleeping(False)
+        else:
+            self.stop_speaking()
 
     def listen_now(self):
         """Orb click: skip the wake word and take the next utterance as a command."""
@@ -594,10 +710,13 @@ class VoiceDaemon:
         return True
 
     def status(self) -> dict:
-        return {"state": self.state, "muted": self.muted, "error": self.error, "model": self.model_size}
+        return {"state": self.state, "muted": self.muted, "sleeping": self.sleeping, "error": self.error,
+                "model": self.model_size}
 
     # ----- internals -----
     def _set_state(self, state: str):
+        if self.sleeping and state in {"idle", "listening", "speaking"}:
+            state = "sleeping"
         self.state = state
         if self.orb:
             self.orb.state = state
@@ -710,25 +829,42 @@ class VoiceDaemon:
                 log(f"no speech recognised (level {level:.4f})")
                 continue
 
-            woke, command = match_wake(text, assistant_name())
+            name = assistant_name()
+            # Asleep: ignore everything except "wake up, Appu"
+            if self.sleeping:
+                heard = text
+                if not is_wake_up(heard, name) and WAKE_UP_PATTERN.search(_normalize(heard)) and self._command_model is not None:
+                    heard = transcribe(self._command_model, utterance)  # "wake up" heard, name unclear: listen again
+                if is_wake_up(heard, name):
+                    self.set_sleeping(False)
+                continue
+
+            if is_hallucination(text):
+                log(f"ignored (background audio, level {level:.4f}): {text}")
+                continue
+            woke, command = match_wake(text, name)
+            command = strip_wake_words(command, name) if woke else command
             rechecked = None
-            # Second chance: the fast model often mishears "Appu" ("pastor", "assume"). The accurate model,
-            # primed with the name, catches most of those. Skipped for one-word noise ("ugh", "thank you").
+            # Second chance: the fast model often mishears "Appu" ("pastor", "assume"). Only trusted when the result is an
+            # instruction and both passes heard mostly the same words (the accurate model
+            # sometimes invents "Appu" out of background audio).
             if not woke and not in_follow_up and self._command_model is not None and len(_normalize(text).split()) >= 2:
                 rechecked = transcribe(self._command_model, utterance, hotwords=True)
-                woke2, command2 = match_wake(rechecked, assistant_name())
-                if woke2:
+                woke2, command2 = match_wake(rechecked, name)
+                command2 = strip_wake_words(command2, name)
+                if woke2 and len(command2) >= 3 and is_command_like(command2) and word_overlap(text, command2) >= 0.5:
                     log(f"wake word found on second listen: {text!r} -> {rechecked!r}")
                     text, woke, command = rechecked, True, command2
             in_conversation = time.time() < self.conversation_until
             if not woke:
-                if in_follow_up:
-                    command = rechecked or text
-                elif in_conversation and is_command_like(rechecked or text):
-                    command = rechecked or text
-                    log(f"follow-up without wake word: {command}")
+                candidate = rechecked or text
+                answer_like = is_command_like(candidate) or len(spoken_digits(candidate)) >= 4  # e.g. the PIN
+                if (in_follow_up or in_conversation) and answer_like and not is_hallucination(candidate):
+                    command = candidate
+                    if not in_follow_up:
+                        log(f"follow-up without wake word: {command}")
                 else:
-                    log(f"ignored (no wake word, level {level:.4f}): {rechecked or text}")
+                    log(f"ignored (no wake word, level {level:.4f}): {candidate}")
                     continue
 
             if woke and len(command) < 3:
@@ -741,13 +877,21 @@ class VoiceDaemon:
             # Re-transcribe the command with the larger, more accurate model when it's loaded
             if self._command_model is not None and rechecked is None:
                 better = transcribe(self._command_model, utterance, hotwords=True)
-                if better:
-                    woke2, command2 = match_wake(better, assistant_name())
-                    if woke2 and len(command2) >= 3:
+                if better and not is_hallucination(better):
+                    woke2, command2 = match_wake(better, name)
+                    command2 = strip_wake_words(command2, name)
+                    if woke2 and len(command2) >= 3 and word_overlap(command, command2) >= 0.4:
                         command = command2
-                    elif not woke:
+                    elif not woke and word_overlap(command, better) >= 0.4:
                         command = better
-                    # Otherwise keep the first pass: the second may have swallowed "Appu" ("who opened ...")
+                    # Otherwise keep the first pass: the second may have swallowed or invented "Appu"
+
+            if is_sleep_command(command):
+                self.set_sleeping(True)
+                continue
+            if WAKE_UP_PATTERN.fullmatch(_normalize(command)):  # "Wake up, Appu" while already awake
+                threading.Thread(target=tones, args=((523, 70), (784, 110)), daemon=True).start()
+                continue
             self.follow_up_until = 0
             # "Appu, stop" while it's talking (or with a reply on hold) just silences it. When nothing is
             # being said, "stop" goes to the manager as usual (e.g. to cancel a pending confirmation).
