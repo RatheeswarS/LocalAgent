@@ -140,12 +140,98 @@ def test_git_repo_must_be_inside_home(tmp_path, monkeypatch):
     assert dev_tools.git_status(repo=str(tmp_path))["status"] == "error"
 
 
-def test_upgrade_refuses_dirty_repo(monkeypatch):
-    upgrader = dev_tools.SelfUpgrader()
-    monkeypatch.setattr(upgrader, "_main_is_clean", lambda: False)
-    result = upgrader.start_self_upgrade("Add a joke-telling skill to Appu")
-    assert result["status"] == "error" and "uncommitted" in result["message"]
+def test_upgrade_needs_a_real_request_and_something_to_apply(tmp_path, monkeypatch):
+    upgrader = dev_tools.SelfUpgrader(job_file=tmp_path / "job.json")
+    monkeypatch.setattr(upgrader, "pending_branches", lambda: [])
+    assert upgrader.start_self_upgrade("hi")["status"] == "error"
     assert upgrader.apply_upgrade()["status"] == "error"
+
+
+def test_upgrade_job_survives_restart(tmp_path):
+    job_file = tmp_path / "job.json"
+    first = dev_tools.SelfUpgrader(job_file=job_file)
+    first.job = {"id": "1", "branch": "appu/upgrade-1", "request": "add a tool", "state": "ready"}
+    first._save()
+    assert dev_tools.SelfUpgrader(job_file=job_file).job["state"] == "ready"
+
+
+def test_interrupted_build_is_marked_failed(tmp_path):
+    job_file = tmp_path / "job.json"
+    job_file.write_text('{"id": "1", "branch": "appu/upgrade-1", "request": "x", "state": "running"}', encoding="utf-8")
+    job = dev_tools.SelfUpgrader(job_file=job_file).job
+    assert job["state"] == "failed" and "restart" in job["summary"]
+
+
+def test_busy_upgrader_refuses_second_start(tmp_path):
+    upgrader = dev_tools.SelfUpgrader(job_file=tmp_path / "job.json")
+    upgrader.job = {"id": "1", "branch": "b", "request": "add a weather tool", "state": "running"}
+    assert "still building" in upgrader.start_self_upgrade("add a tool that closes tabs")["message"]
+    upgrader.job["state"] = "ready"
+    assert "install the upgrade" in upgrader.start_self_upgrade("add a tool that closes tabs")["message"]
+
+
+class FakeUpgrader:
+    def __init__(self, state=None, pending=()):
+        self.job = {"state": state} if state else None
+        self.pending = list(pending)
+        self.calls = []
+
+    def start_self_upgrade(self, request):
+        self.calls.append(("start", request))
+        return {"message": "On it."}
+
+    def pending_branches(self):
+        return self.pending
+
+    def apply_upgrade(self):
+        self.calls.append(("apply",))
+        return {"message": "Upgrade installed."}
+
+    def merge_pending_upgrades(self):
+        self.calls.append(("merge",))
+        return {"message": "Merged."}
+
+    def discard_upgrade(self):
+        self.calls.append(("discard",))
+        return {"message": "Discarded."}
+
+    def upgrade_status(self):
+        self.calls.append(("status",))
+        return {"message": "Still building."}
+
+
+@pytest.mark.parametrize("said", [
+    "upgrade yourself to close chrome tabs by name",
+    "add a tool that reads my calendar",
+    "Appu, can you add a new feature to tell me the weather every morning and then read it out loud",
+    "give yourself the ability to control spotify",
+    "build a new command for checking cricket scores",
+    "update your code so that the orb glows red when the battery is low",
+])
+def test_upgrade_phrases_start_upgrade_directly(said):
+    from backend.agents.fast_router import FastRouter
+    up = FakeUpgrader()
+    assert FastRouter(upgrader=up).try_handle(said) == "On it."
+    assert up.calls[0][0] == "start"
+
+
+@pytest.mark.parametrize("said, call", [
+    ("install the upgrade", "apply"), ("apply the update", "apply"), ("merge your branches", "merge"),
+    ("merge all pending upgrades", "merge"), ("discard the upgrade", "discard"),
+    ("how's the upgrade going", "status"), ("is the upgrade ready", "status"),
+])
+def test_upgrade_follow_ups(said, call):
+    from backend.agents.fast_router import FastRouter
+    up = FakeUpgrader(state="ready")
+    assert FastRouter(upgrader=up).try_handle(said)
+    assert up.calls == [(call,)]
+
+
+def test_install_it_only_means_upgrade_when_one_is_waiting():
+    from backend.agents.fast_router import FastRouter
+    assert FastRouter(upgrader=FakeUpgrader()).try_handle("install it") is None
+    up = FakeUpgrader(state="ready")
+    assert FastRouter(upgrader=up).try_handle("install it") == "Upgrade installed."
 
 
 @pytest.mark.parametrize("heard, command", [

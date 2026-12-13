@@ -8,8 +8,9 @@ Tradeoffs: only the ACTIVE tab's URL is visible per window (UIA has no URL for b
 CDP remote debugging or an extension), and calls take ~0.5-1.5 s because UIA runs in a short PowerShell process
 using the .NET UIAutomationClient that ships with Windows (no extra Python dependency).
 
-Safety: this module never opens, closes, or navigates tabs and never types into pages. The only actions are
-UIA Select on a tab-strip item and raising the Chrome window.
+Safety: this module never opens or navigates tabs and never types into pages. The only actions are UIA Select on a
+tab-strip item, pressing a tab's own Close button (close_chrome_tab / close_other_chrome_tabs), and raising the
+Chrome window.
 """
 import base64
 import ctypes
@@ -91,6 +92,28 @@ if ($req.mode -eq 'list') {
   elseif ($target.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$p)) { $p.Invoke() }
   else { ConvertTo-Json @{ ok = $false; error = 'Chrome did not expose a way to select that tab.' } -Compress; exit }
   ConvertTo-Json @{ ok = $true; title = $target.Current.Name } -Compress
+} elseif ($req.mode -eq 'close') {
+  # Press each target tab's own Close button (no focus change, no tab cycling). Re-read the strip each time.
+  $closed = New-Object System.Collections.ArrayList
+  $failed = New-Object System.Collections.ArrayList
+  foreach ($want in $req.targets) {
+    $acc = Get-Window $want.hwnd
+    $target = $null
+    if ($want.index -lt $acc.tabs.Count -and $acc.tabs[$want.index].Current.Name -eq $want.title) { $target = $acc.tabs[$want.index] }
+    else { foreach ($t in $acc.tabs) { if ($t.Current.Name -eq $want.title) { $target = $t; break } } }
+    if ($target -eq $null) { $failed.Add($want.title) | Out-Null; continue }
+    $button = $null
+    $c = $walker.GetFirstChild($target)
+    while ($c -ne $null) {
+      if ($c.Current.ControlType -eq $CT::Button) { $button = $c; break }
+      $c = $walker.GetNextSibling($c)
+    }
+    $p = $null
+    if ($button -ne $null -and $button.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$p)) {
+      $p.Invoke(); $closed.Add($want.title) | Out-Null; Start-Sleep -Milliseconds 120
+    } else { $failed.Add($want.title) | Out-Null }
+  }
+  ConvertTo-Json @{ ok = ($closed.Count -gt 0); closed = @($closed); failed = @($failed) } -Compress
 }
 """
 
@@ -259,3 +282,74 @@ def switch_chrome_tab(title_query: str) -> dict:
     return {"status": "success", "result": "switched", "title": target["title"], "window": target["window"],
             "window_title": target["window_title"], "window_focused": bool(focused),
             "message": f"Switched to {target['title']}."}
+
+
+# ---------------------------------------------------------------- closing tabs
+
+def _close(targets: list[dict]) -> dict:
+    try:
+        done = _uia({"mode": "close", "targets": [
+            {"hwnd": t["hwnd"], "index": t["index"], "title": t["title"]} for t in targets
+        ]})
+    except ChromeAutomationError as exc:
+        return {"status": "error", "result": "automation_error", "message": f"Couldn't close the tab: {exc}"}
+    closed = [str(t) for t in (done.get("closed") or [])] if isinstance(done, dict) else []
+    failed = [str(t) for t in (done.get("failed") or [])] if isinstance(done, dict) else []
+    if not closed:
+        return {"status": "error", "result": "automation_error", "failed": failed,
+                "message": "Chrome didn't let me close that tab."}
+    label = closed[0] if len(closed) == 1 else f"{len(closed)} tabs"
+    note = f" Couldn't close: {'; '.join(failed)}." if failed else ""
+    return {"status": "success", "result": "closed", "closed": closed, "failed": failed,
+            "message": f"Closed {label}.{note}"}
+
+
+def close_chrome_tab(title_query: str = "", close_all_matches: bool = False) -> dict:
+    """Close a tab in the user's own Chrome.
+
+    title_query empty -> the tab you're looking at (active tab of the front Chrome window).
+    Otherwise the tab whose title contains title_query (case-insensitive). If several match, nothing is closed
+    and the candidates are returned, unless close_all_matches=true (e.g. "close all YouTube tabs").
+    Closed tabs can be brought back with Ctrl+Shift+T.
+    """
+    try:
+        tabs = _collect_tabs()
+    except ChromeAutomationError as exc:
+        return {"status": "error", "result": "automation_error", "message": f"Couldn't read Chrome's tabs: {exc}"}
+    if not tabs:
+        return {"status": "error", "result": "no_chrome", "message": "Chrome isn't open (no Chrome windows found)."}
+
+    query = (title_query or "").strip().lower()
+    if query in {"", "this", "current", "this tab", "current tab", "active", "active tab"}:
+        front = [t for t in tabs if t["window"] == 1 and t["active"]]
+        if not front:
+            return {"status": "error", "result": "no_match", "message": "Couldn't tell which tab is active."}
+        return _close(front)
+
+    exact = [t for t in tabs if t["title"].strip().lower() == query]
+    partial = [t for t in tabs if query in t["title"].lower()]
+    if not partial:
+        titles = [t["title"] for t in tabs]
+        return {"status": "error", "result": "no_match", "available_tabs": titles,
+                "message": f"No Chrome tab matches '{title_query}'. Open tabs: " + "; ".join(titles)}
+    if close_all_matches:
+        return _close(partial)
+    if len(exact) == 1:
+        return _close(exact)
+    if len(partial) == 1:
+        return _close(partial)
+    return {"status": "error", "result": "multiple_matches", "candidates": [_public(t) for t in partial],
+            "message": f"{len(partial)} tabs match '{title_query}': " + "; ".join(t["title"] for t in partial)
+                       + ". Which one, or all of them?"}
+
+
+def close_other_chrome_tabs() -> dict:
+    """Close every tab in the front Chrome window except the one you're looking at."""
+    try:
+        tabs = _collect_tabs()
+    except ChromeAutomationError as exc:
+        return {"status": "error", "result": "automation_error", "message": f"Couldn't read Chrome's tabs: {exc}"}
+    others = [t for t in tabs if t["window"] == 1 and not t["active"]]
+    if not others:
+        return {"status": "success", "result": "nothing_to_close", "closed": [], "message": "There are no other tabs."}
+    return _close(others)

@@ -1,4 +1,4 @@
-"""switch_chrome_tab / list_chrome_tabs with the UI Automation layer mocked out."""
+"""switch/list/close Chrome tabs with the UI Automation layer mocked out."""
 import pytest
 
 from backend.tools import browser_tools, chrome_tabs, tab_tools
@@ -27,7 +27,9 @@ class FakeChrome:
 
     def uia(self, request):
         self.requests.append(request)
-        assert request["mode"] in {"list", "select"}  # Nothing else (no close/open/navigate) is ever asked for
+        assert request["mode"] in {"list", "select", "close"}  # Never open/navigate
+        if request["mode"] == "close":
+            return {"ok": True, "closed": [t["title"] for t in request["targets"]], "failed": []}
         if request["mode"] == "list":
             if self.list_error:
                 raise chrome_tabs.ChromeAutomationError(self.list_error)
@@ -39,6 +41,10 @@ class FakeChrome:
     @property
     def selects(self):
         return [r for r in self.requests if r["mode"] == "select"]
+
+    @property
+    def closed(self):
+        return [t["title"] for r in self.requests if r["mode"] == "close" for t in r["targets"]]
 
 
 @pytest.fixture
@@ -194,10 +200,47 @@ def test_uia_passes_request_and_parses_json(monkeypatch):
     assert '"mode": "select"' in seen["env"]["APPU_UIA_REQUEST"]
 
 
-def test_uia_script_has_no_tab_open_close_or_keystrokes():
+def test_uia_script_has_no_tab_open_or_keystrokes():
     script = chrome_tabs._UIA_SCRIPT.lower()
-    for forbidden in ("sendkeys", "keybd_event", "ctrl+w", "ctrl+t", "close", "navigate", "setvalue"):
+    for forbidden in ("sendkeys", "keybd_event", "ctrl+w", "ctrl+t", "navigate", "setvalue"):
         assert forbidden not in script
+    # Closing happens only in the explicit 'close' mode, by pressing a tab's own button
+    select_part = script.split("$req.mode -eq 'select'")[1].split("$req.mode -eq 'close'")[0]
+    assert "controltype]::button" not in select_part.replace("$ct::button", "controltype]::button")
+
+
+def test_close_current_tab(chrome):
+    result = chrome_tabs.close_chrome_tab()
+    assert result["status"] == "success" and chrome.closed == ["Inbox - Gmail"]
+
+
+def test_close_tab_by_name(chrome):
+    assert chrome_tabs.close_chrome_tab("python docs")["message"] == "Closed Python docs."
+    assert chrome.closed == ["Python docs"]
+
+
+def test_close_ambiguous_asks(chrome):
+    result = chrome_tabs.close_chrome_tab("python")
+    assert result["result"] == "multiple_matches" and chrome.closed == []
+
+
+def test_close_all_matches(chrome):
+    result = chrome_tabs.close_chrome_tab("python", close_all_matches=True)
+    assert result["status"] == "success" and chrome.closed == ["Python docs", "Python tutorial"]
+
+
+def test_close_exact_title_wins(chrome):
+    chrome_tabs.close_chrome_tab("GitHub")
+    assert chrome.closed == ["GitHub"]
+
+
+def test_close_no_match_closes_nothing(chrome):
+    assert chrome_tabs.close_chrome_tab("netflix")["result"] == "no_match" and chrome.closed == []
+
+
+def test_close_other_tabs_keeps_current_window_active_tab(chrome):
+    chrome_tabs.close_other_chrome_tabs()
+    assert chrome.closed == ["GitHub", "GitHub Pull Requests"]
 
 
 class FakeUser32:

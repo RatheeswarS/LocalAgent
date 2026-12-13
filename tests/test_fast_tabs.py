@@ -13,6 +13,9 @@ def calls(monkeypatch):
                  "current_tab", "window_action", "open_folder"]:
         monkeypatch.setattr(tab_tools, name, ok(name))
     monkeypatch.setattr(fr, "open_url", ok("open_url"))
+    monkeypatch.setattr(fr.chrome_tabs, "close_chrome_tab",
+                        lambda name, close_all_matches=False: log.append(("close_tab_named", name)) or {"status": "success", "message": "Closed."})
+    monkeypatch.setattr(fr.chrome_tabs, "close_other_chrome_tabs", lambda: log.append(("close_others",)) or {"status": "success", "message": "Closed 2 tabs."})
     monkeypatch.setattr(fr, "open_app", ok("open_app"))
     monkeypatch.setattr(fr.media_tools, "lock_screen", ok("lock_screen"))
     monkeypatch.setattr(fr.media_tools, "media_control", ok("media_control"))
@@ -33,7 +36,7 @@ def router():
 
 @pytest.mark.parametrize("said, expected", [
     ("open a new tab", ("browser_shortcut", "new_tab")),
-    ("Appu new tab please", None),  # wake word is stripped before the router; raw text isn't a command
+    ("Appu new tab please", ("browser_shortcut", "new_tab")),  # typed chat often starts with the name
     ("new tab", ("browser_shortcut", "new_tab")),
     ("close this tab", ("browser_shortcut", "close_tab")),
     ("close the tab", ("browser_shortcut", "close_tab")),
@@ -42,6 +45,8 @@ def router():
     ("close youtube tab", ("close_tab_named", "YouTube")),
     ("close youtube", ("close_tab_named", "YouTube")),
     ("close all the whatsapp tabs", ("close_tab_named", "WhatsApp")),
+    ("close all other tabs", ("close_others",)),
+    ("close all tabs except this one", ("close_others",)),
     ("reopen the last closed tab", ("browser_shortcut", "reopen_tab")),
     ("bring back the tab", ("browser_shortcut", "reopen_tab")),
     ("next tab", ("browser_shortcut", "next_tab")),

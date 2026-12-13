@@ -21,7 +21,8 @@ from backend.providers.claude_cli import ClaudeCLIProvider
 from backend.skills.skill_loader import SkillLoader
 from backend.tools import email_tools, media_tools
 from backend.tools.browser_tools import BrowserController, get_active_chrome_tab
-from backend.tools.chrome_tabs import switch_chrome_tab
+from backend.tools.chrome_tabs import close_chrome_tab, close_other_chrome_tabs, list_chrome_tabs, switch_chrome_tab
+from backend.tools.tab_tools import browser_shortcut
 from backend.tools.dev_tools import SelfUpgrader, git_commit, git_push, git_status, run_laptop_task
 from backend.tools.file_tools import list_files, read_file, write_file
 from backend.tools.productivity_tools import (
@@ -113,6 +114,10 @@ def build_registries(reminders: ReminderStore | None = None, todos: TodoStore | 
     web_browser = ToolRegistry()
     web_browser.register("get_active_chrome_tab", get_active_chrome_tab, "Tabs open in the user's own Chrome/Edge: active titles per window, plus chrome_tabs listing every Chrome tab (active marked, with URL for active tabs).")
     web_browser.register("switch_chrome_tab", switch_chrome_tab, "Switch to (focus) a tab in the user's own Chrome by title (case-insensitive partial match). Never opens/closes tabs; lists candidates if several match.")
+    web_browser.register("list_chrome_tabs", list_chrome_tabs, "Every tab in the user's own Chrome windows (active marked, URL for active tabs).")
+    web_browser.register("close_chrome_tab", close_chrome_tab, "Close a tab in the user's own Chrome: title_query='' closes the current tab; otherwise the tab whose title contains it. close_all_matches=true closes every match.")
+    web_browser.register("close_other_chrome_tabs", close_other_chrome_tabs, "Close every tab in the front Chrome window except the current one.", risky=True)
+    web_browser.register("chrome_shortcut", browser_shortcut, "Keyboard action in the user's own Chrome: new_tab, reopen_tab, next_tab, previous_tab, back, forward, reload, zoom_in, zoom_out, zoom_reset, fullscreen, scroll_down, scroll_up, top, bottom, new_window, incognito, history, downloads, bookmark.")
     web_browser.register("browser_open", browser.browser_open, "Open a website in Appu's Chrome window.")
     web_browser.register("youtube_search", browser.youtube_search, "Search YouTube; returns top videos.")
     web_browser.register("youtube_play", browser.youtube_play, "Play a video by URL or by search words (top result).")
@@ -135,6 +140,7 @@ def build_registries(reminders: ReminderStore | None = None, todos: TodoStore | 
     developer.register("upgrade_status", upgrader.upgrade_status, "State of the current/last self-upgrade.")
     developer.register("apply_upgrade", upgrader.apply_upgrade, "Install the tested upgrade and restart Appu (auto-rollback on failure).", risky=True)
     developer.register("discard_upgrade", upgrader.discard_upgrade, "Throw away the pending upgrade.")
+    developer.register("merge_pending_upgrades", upgrader.merge_pending_upgrades, "Merge every leftover Appu upgrade branch into main (re-tested), delete them, restart.", risky=True)
     developer.register("git_status", git_status, "Branch, changed files, unpushed commits (repo='' means Appu).")
     developer.register("git_commit", git_commit, "Stage all changes and commit with a message.", risky=True)
     developer.register("git_push", git_push, "Push the current branch to origin.", risky=True)
@@ -163,13 +169,14 @@ def build_appu(reminders: ReminderStore | None = None, todos: TodoStore | None =
     `notify(title, message)` receives background events such as "upgrade ready".
     """
     reminders = reminders or ReminderStore()
-    registries = build_registries(reminders, todos, upgrader=SelfUpgrader(notify=notify))
+    upgrader = SelfUpgrader(notify=notify)
+    registries = build_registries(reminders, todos, upgrader=upgrader)
     brain = brain or ClaudeCLIProvider()
     agent_classes = [FileAgent, SystemAgent, WebAgent, BrowserAgent, EmailAgent, SchedulerAgent, MediaAgent,
                      ProductivityAgent, DeveloperAgent, OperatorAgent]
     agents = {cls.name: cls(brain=brain, registry=registries[cls.name]) for cls in agent_classes}
     return ManagerAgent(brain=brain, agents=agents, memory=MemoryStore(), skills=SkillLoader(),
-                        fast_router=FastRouter(reminders=reminders, show_screen=show_screen, todos=todos))
+                        fast_router=FastRouter(reminders=reminders, show_screen=show_screen, todos=todos, upgrader=upgrader))
 
 
 def main():

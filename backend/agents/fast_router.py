@@ -10,7 +10,7 @@ from urllib.parse import quote_plus
 from urllib.request import Request, urlopen
 
 from backend.core.persona import user_title
-from backend.tools import media_tools, tab_tools
+from backend.tools import chrome_tabs, media_tools, tab_tools
 from backend.tools.productivity_tools import read_clipboard, read_quick_notes, save_quick_note
 from backend.tools.system_tools import APPROVED_APPS, CLOSABLE_APPS, get_system_status, open_app, open_url
 
@@ -40,7 +40,7 @@ NUMBER_WORDS = {
     "fifteen": 15, "twenty": 20, "thirty": 30, "forty": 40, "forty five": 45, "fifty": 50, "sixty": 60, "a": 1, "an": 1,
 }
 FILLER = re.compile(
-    r"^(?:(?:hey|ok|okay|so|please|kindly|can you|could you|would you|will you|i want you to|i need you to|"
+    r"^(?:(?:hey|hi|appu|ok|okay|so|please|kindly|can you|could you|would you|will you|i want you to|i need you to|"
     r"just|now|quickly|go ahead and)\s+)+|(?:\s+(?:please|for me|now|right now|quickly|thanks|thank you))+$"
 )
 MULTI_STEP = re.compile(r"\b(and then|then|and also|after that|and save|and tell|and send|and summari[sz]e|and find|and check)\b")
@@ -48,6 +48,12 @@ STEP_SPLIT = re.compile(r"\s*(?:,\s*)?\b(?:and then|then|and also|after that|and
 ORDINALS = {"first": 1, "second": 2, "third": 3, "fourth": 4, "fifth": 5, "sixth": 6, "seventh": 7, "eighth": 8,
             "last": 9, "1st": 1, "2nd": 2, "3rd": 3, "4th": 4, "5th": 5, "6th": 6, "7th": 7, "8th": 8}
 TAB = r"(?:tab|tabs)"
+UPGRADE_REQUEST = (
+    r"(?:upgrade|improve|update|extend) (?:yourself|your ?self|your code|appu)(?: so that| so| to| with| by| and)? (.{6,})|"
+    r"(?:add|build|create|make|write|give yourself|give appu) (?:a |an |the )?(?:new )?(?:tool|feature|capability|ability|command|skill to your code|function)s?"
+    r"(?: to (?:yourself|appu|your code))?(?: that| which| to| for| so (?:that )?(?:you|it) can)? (.{6,})|"
+    r"(?:give yourself|teach yourself|i want you to be able|make yourself able) to (.{6,})"
+)
 
 
 def _num(text: str) -> float | None:
@@ -74,9 +80,10 @@ def youtube_top_result(query: str) -> tuple[str, str] | None:
 
 
 class FastRouter:
-    def __init__(self, reminders=None, show_screen=None, todos=None):
+    def __init__(self, reminders=None, show_screen=None, todos=None, upgrader=None):
         self.reminders = reminders
         self.todos = todos
+        self.upgrader = upgrader
         self.show_screen = show_screen
         self.orb_control = None  # Set by the server once the desktop voice/orb is running
         self.rules = [
@@ -97,10 +104,20 @@ class FastRouter:
              r"(increase|raise|decrease|lower|reduce) (?:the )?volume(?: by (\w+)(?: percent| %)?)?|(louder|quieter|softer)", self._volume),
             (r"(?:set |change )?(?:the )?(?:screen )?brightness to (\w+)(?: percent| %)?", self._brightness_set),
             (r"(?:turn )?(?:the )?(?:screen )?brightness (up|down)|(increase|raise|decrease|lower|reduce|dim) (?:the )?(?:screen )?brightness", self._brightness),
+            # ----- self-upgrade (straight to the upgrader, no planning step) -----
+            (UPGRADE_REQUEST, self._start_upgrade),
+            (r"(?:install|apply|use|merge)(?: the| my| your| that)?(?: new)? (?:upgrade|update)s?|install it|apply it",
+             self._apply_upgrade),
+            (r"merge(?: all)?(?: your| the| appu'?s?| pending| leftover| old)* (?:upgrade )?(?:branches|upgrades)", self._merge_upgrades),
+            (r"(?:discard|cancel|drop|throw away|delete)(?: the| that| my)? (?:upgrade|update)", self._discard_upgrade),
+            (r"(?:how'?s|how is|what'?s|status of|check)(?: the| my| your)? (?:upgrade|update)(?: going| status| doing)?|upgrade status|is the upgrade (?:ready|done)",
+             self._upgrade_status),
             # ----- browser tabs (the user's own Chrome/Edge) -----
             (r"(?:open |start |create )?(?:a )?(?:new|blank|empty) tab|open (?:a|another) tab", lambda m: self._browser("new_tab", "New tab open.")),
             (r"close (?:this|the|my|current|the current|that|active|the active) tab|close tab|close it|close this page|close the page",
              lambda m: self._browser("close_tab")),
+            (r"close (?:all )?(?:the )?other " + TAB + r"|close all (?:tabs )?(?:except|but) (?:this|the current)(?: one| tab)?",
+             lambda m: self._close_others()),
             (r"close (?:the |my |all )?(?:the )?(.+?) " + TAB, self._close_named_tab),
             (r"(?:re-?open|restore|bring back|undo close|undo closing)(?: the)?(?: last| previous)?(?: closed)? tab|"
              r"open (?:the )?(?:last )?closed tab", lambda m: self._browser("reopen_tab")),
@@ -169,7 +186,11 @@ class FastRouter:
         while previous != cleaned:  # Strip polite filler at both ends, repeatedly
             previous = cleaned
             cleaned = FILLER.sub("", cleaned).strip()
-        if not cleaned or len(cleaned) > 160:
+        if not cleaned:
+            return None
+        if self.upgrader and re.fullmatch(UPGRADE_REQUEST, cleaned, flags=re.S) and len(cleaned) <= 1500:
+            return self._run_one(cleaned)  # Upgrade requests are long sentences; send them straight to the builder
+        if len(cleaned) > 160:
             return None
         if not MULTI_STEP.search(cleaned) and len(cleaned) <= 80:
             reply = self._run_one(cleaned)
@@ -221,10 +242,26 @@ class FastRouter:
         return self._say(tab_tools.browser_shortcut(action), success)
 
     def _close_named_tab(self, m):
+        everything = bool(re.match(r"close (?:the |my )?all\b", m.group(0)))
         name = re.sub(r"^(?:the|my|all|all the)\s+", "", m.group(1)).strip()
-        if name in {"this", "current", "that", "active", "other", "these"}:
+        if name in {"this", "current", "that", "active", "these"}:
             return None
-        return self._say(tab_tools.close_tab_named(SITE_NAMES.get(name, name)))
+        if name in {"other", "the other", "all other", "all the other"}:
+            return self._close_others()
+        return self._close_tab_by_name(SITE_NAMES.get(name, name), everything)
+
+    def _close_tab_by_name(self, name: str, everything: bool = False) -> str | None:
+        """Press the tab's own close button (all Chrome windows, no tab flipping); keyboard fallback for Edge etc."""
+        result = chrome_tabs.close_chrome_tab(name, close_all_matches=everything)
+        if result["status"] == "success" or result.get("result") == "multiple_matches":
+            return result["message"]
+        if result.get("result") == "no_match":
+            return f"There's no {name} tab open."
+        return self._say(tab_tools.close_tab_named(name))
+
+    def _close_others(self):
+        result = chrome_tabs.close_other_chrome_tabs()
+        return result["message"] if result["status"] == "success" else None
 
     def _switch_tab(self, m):
         name = re.sub(r"^(?:the|my)\s+", "", m.group(1)).strip()
@@ -282,6 +319,29 @@ class FastRouter:
     def _lock(_m):
         result = media_tools.lock_screen()
         return "Locking up." if result["status"] == "success" else None
+
+    # ------------------------------------------------------------ handlers: self-upgrade
+    def _start_upgrade(self, m):
+        if not self.upgrader:
+            return None
+        return self.upgrader.start_self_upgrade(m.string)["message"]  # Full sentence: the builder needs the context
+
+    def _apply_upgrade(self, m):
+        if not self.upgrader:
+            return None
+        has_work = (self.upgrader.job or {}).get("state") == "ready" or self.upgrader.pending_branches()
+        if m.group(0) in {"install it", "apply it"} and not has_work:
+            return None  # "install it" about something else: let the Manager work it out
+        return self.upgrader.apply_upgrade()["message"]
+
+    def _merge_upgrades(self, _m):
+        return self.upgrader.merge_pending_upgrades()["message"] if self.upgrader else None
+
+    def _discard_upgrade(self, _m):
+        return self.upgrader.discard_upgrade()["message"] if self.upgrader else None
+
+    def _upgrade_status(self, _m):
+        return self.upgrader.upgrade_status()["message"] if self.upgrader else None
 
     # ------------------------------------------------------------ handlers: productivity
     def _add_todo(self, m):
@@ -474,7 +534,7 @@ class FastRouter:
             return None
         if name not in SITES and not re.fullmatch(r"[a-z0-9-]+(\.[a-z0-9-]+)*\.[a-z]{2,}", name):
             return None
-        return self._say(tab_tools.close_tab_named(SITE_NAMES.get(name, name)))
+        return self._close_tab_by_name(SITE_NAMES.get(name, name))
 
     @staticmethod
     def _search(m):

@@ -1,0 +1,25 @@
+"""Safety net: tests may never start a real self-upgrade or change Appu's real git repo."""
+from pathlib import Path
+
+import pytest
+
+from backend.tools import dev_tools
+
+MUTATING = {"worktree", "branch", "merge", "rebase", "commit", "add", "checkout", "reset", "push", "stash"}
+
+
+@pytest.fixture(autouse=True)
+def no_real_upgrades(tmp_path, monkeypatch):
+    real_git = dev_tools._git
+    real_root = dev_tools.PROJECT_ROOT.resolve()
+
+    def guarded(args, cwd=dev_tools.PROJECT_ROOT, timeout=60):
+        read_only = args[:1] == ["branch"] and ("--merged" in args or "--format" in " ".join(args))
+        if Path(cwd).resolve() == real_root and args and args[0] in MUTATING and not read_only:
+            raise AssertionError(f"test tried to change Appu's real repo: git {' '.join(args)}")
+        return real_git(args, cwd, timeout)
+
+    monkeypatch.setattr(dev_tools, "_git", guarded)
+    monkeypatch.setattr(dev_tools, "_run_claude", lambda *a, **k: {"ok": False, "text": "disabled in tests"})
+    monkeypatch.setattr(dev_tools, "JOB_FILE", tmp_path / "upgrade_job.json")
+    monkeypatch.setattr(dev_tools, "WORKTREE_DIR", tmp_path / "upgrade-worktree")
