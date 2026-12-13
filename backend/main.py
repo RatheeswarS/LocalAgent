@@ -21,6 +21,7 @@ from backend.providers.claude_cli import ClaudeCLIProvider
 from backend.skills.skill_loader import SkillLoader
 from backend.tools import email_tools, media_tools
 from backend.tools.browser_tools import BrowserController, get_active_chrome_tab
+from backend.tools.chrome_tabs import switch_chrome_tab
 from backend.tools.dev_tools import SelfUpgrader, git_commit, git_push, git_status, run_laptop_task
 from backend.tools.file_tools import list_files, read_file, write_file
 from backend.tools.productivity_tools import (
@@ -110,7 +111,8 @@ def build_registries(reminders: ReminderStore | None = None, todos: TodoStore | 
                           risky=lambda args: bool(args.get("close_distractions")))
 
     web_browser = ToolRegistry()
-    web_browser.register("get_active_chrome_tab", get_active_chrome_tab, "Titles of tabs/videos open in the user's own Chrome/Edge windows.")
+    web_browser.register("get_active_chrome_tab", get_active_chrome_tab, "Tabs open in the user's own Chrome/Edge: active titles per window, plus chrome_tabs listing every Chrome tab (active marked, with URL for active tabs).")
+    web_browser.register("switch_chrome_tab", switch_chrome_tab, "Switch to (focus) a tab in the user's own Chrome by title (case-insensitive partial match). Never opens/closes tabs; lists candidates if several match.")
     web_browser.register("browser_open", browser.browser_open, "Open a website in Appu's Chrome window.")
     web_browser.register("youtube_search", browser.youtube_search, "Search YouTube; returns top videos.")
     web_browser.register("youtube_play", browser.youtube_play, "Play a video by URL or by search words (top result).")

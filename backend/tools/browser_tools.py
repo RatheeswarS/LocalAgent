@@ -259,8 +259,20 @@ def get_active_chrome_tab() -> dict:
     if not titles:
         return {"status": "error", "message": "No Chrome or Edge window is open."}
     cleaned = [t.rsplit(" - ", 1)[0] for t in titles]
-    return {
+    result = {
         "status": "success",
         "active_tabs": cleaned,
         "youtube": [t.removesuffix(" - YouTube") for t in cleaned if t.endswith(" - YouTube")],
     }
+    # Every Chrome tab (active one marked, with its URL) via UI Automation; window titles above still work without it.
+    from backend.tools.chrome_tabs import list_chrome_tabs
+
+    try:
+        detailed = list_chrome_tabs()
+    except Exception as exc:  # Never let the optional detail break the basic answer
+        detailed = {"status": "error", "message": str(exc)}
+    if detailed.get("status") == "success":
+        result["chrome_tabs"] = detailed["tabs"]
+    else:
+        result["chrome_tabs_note"] = detailed.get("message", "Tab details unavailable.")
+    return result
