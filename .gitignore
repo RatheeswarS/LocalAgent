@@ -12,6 +12,8 @@ __pycache__/
 database/*.db
 database/*.json
 database/*.tmp
+# Labelled recordings of your voice (speech-recognition test set)
+database/voice_tests/
 workspace/*
 /memory/
 logs/

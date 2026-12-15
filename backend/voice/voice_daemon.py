@@ -41,8 +41,14 @@ def normalize(audio: np.ndarray, target_peak: float = 0.9, max_gain: float = 40.
     return (audio * min(target_peak / peak, max_gain)).astype(np.float32)
 
 
-def save_clip(audio: np.ndarray, label: str, keep: int = 20) -> None:
-    """Keep the last few utterances locally (logs/ is git-ignored) for debugging recognition."""
+def save_clip(audio: np.ndarray, label: str, keep: int | None = None) -> None:
+    """Keep the last few utterances locally (logs/ is git-ignored) for debugging recognition and for labelling
+    into a test set (scripts/label_clips.py). APPU_VOICE_CLIPS sets how many are kept (default 20)."""
+    if keep is None:
+        try:
+            keep = max(1, int(os.getenv("APPU_VOICE_CLIPS", "20")))
+        except ValueError:
+            keep = 20
     import wave
     try:
         CLIP_DIR.mkdir(parents=True, exist_ok=True)
