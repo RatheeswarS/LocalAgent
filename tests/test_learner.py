@@ -216,3 +216,43 @@ def test_open_site_tab_switches_or_opens(monkeypatch):
     monkeypatch.setattr(fr.tab_tools, "switch_to_tab", lambda name: {"status": "success", "message": "Switched to YouTube."})
     assert router.try_handle("opened youtube tab") == "Switched to YouTube."
     assert len(opened) == 2
+
+
+# ---------------------------------------------------------------- "no, I meant X"
+
+def test_correction_maps_misheard_sentence_to_what_was_meant(tmp_path):
+    calls = []
+    regs = make_registries(calls)
+    learner = Learner(tmp_path / "l.json", preferences=Preferences(tmp_path / "p.json"))
+    learner.learn("open on note", [("system_agent", [{"tool": "open_app", "arguments": {"app_name": "notepad"}, "status": "success"}])], regs)
+    learner.note_request("open on note")
+    assert learner.correction("no, I meant open OneNote") == "open OneNote"
+    assert learner.resolve_alias("open on note") == "open OneNote"
+    assert learner.replay("open on note", regs) is None  # The wrong recipe is gone
+
+
+def test_correction_needs_a_recent_standalone_request(tmp_path):
+    learner = Learner(tmp_path / "l.json", preferences=Preferences(tmp_path / "p.json"))
+    assert learner.correction("no I meant spotify") is None  # Nothing to correct
+    learner.note_request("play it")
+    assert learner.correction("no I meant play believer") == "play believer"
+    assert learner.resolve_alias("play it") is None  # "it" depends on context: no shortcut saved
+    learner.note_request("open the news")
+    learner.last_request = (learner.last_request[0], learner.last_request[1] - 600)
+    assert learner.correction("no I meant open the notes") is None  # Too long ago
+    assert learner.correction("open youtube") is None
+
+
+def test_manager_runs_the_corrected_request(tmp_path):
+    class Router:
+        started_claude_code = False
+        last_quiet = True
+
+        def try_handle(self, text):
+            return {"open onenote": "Opening OneNote.", "open on note": "Opening Notepad."}.get(text.lower())
+
+    learner = Learner(tmp_path / "l.json", preferences=Preferences(tmp_path / "p.json"))
+    manager = ManagerAgent(brain=CountingBrain(ScriptedBrain()), agents={}, fast_router=Router(), learner=learner)
+    assert manager.handle_request("open on note")["final_answer"] == "Opening Notepad."
+    assert manager.handle_request("no, I meant open OneNote")["final_answer"] == "Opening OneNote."
+    assert manager.handle_request("open on note")["final_answer"] == "Opening OneNote."  # Learned the correction

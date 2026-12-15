@@ -7,7 +7,7 @@ from collections import deque
 from backend.agents.base_agent import BaseAgent, ConfirmationRequired, Emit, parse_json_object
 from backend.core import telemetry
 from backend.core.command_history import CLAUDE_CODE_TOOLS
-from backend.core.learner import is_noise
+from backend.core.learner import CORRECTION, is_noise, normalize
 from backend.core.pin import pin_matches, redact_pin
 from backend.core.persona import assistant_name, now_text, persona_prompt, speaking_style, user_title
 
@@ -187,6 +187,8 @@ RULES:
 
         if time.time() - pending["created"] > CONFIRMATION_TTL_SECONDS:
             return None  # Expired: treat the message as a brand-new request
+        if CORRECTION.fullmatch(normalize(user_request)):
+            return None  # "No, I meant ...": drop the waiting action and do what was meant instead
         if pending.get("needs_pin"):
             if pin_matches(user_request):
                 return self._run_confirmed(user_request, pending, emit)
@@ -364,10 +366,18 @@ RULES:
         with self._lock:  # One Claude request at a time: agents share the brain and the laptop
             return self._run_with_claude(request, notify)
 
-    def _try_local(self, user_request: str, notify, source: str) -> dict | str:
-        """A finished report when the request can be handled without Claude, else the request to plan."""
+    def _try_local(self, user_request: str, notify, source: str, original: str | None = None) -> dict | str:
+        """A finished report when the request can be handled without Claude, else the request to plan.
+        original: the correction the user actually said ("no, I meant ..."), when user_request is what they meant."""
+        if original is not None:  # Already corrected: handle what was meant, without noting it as a new request
+            request = self.learner.resolve_alias(user_request) or user_request
+            return self._local_routes(original, request, notify, source)
         request = user_request
         if self.learner:
+            corrected = self.learner.correction(user_request)  # "No, I meant X" right after a misheard request
+            if corrected:
+                return self._try_local(corrected, notify, source, original=user_request)
+            self.learner.note_request(user_request)
             meta = self.learner.handle_meta(user_request)
             if meta:
                 return self._local(user_request, meta[0], "Local reply", notify, quiet=meta[1])
@@ -375,7 +385,10 @@ RULES:
             if alias:
                 print(f"[Learner] shortcut: {user_request!r} -> {alias!r}")
                 request = alias
+        return self._local_routes(user_request, request, notify, source)
 
+    def _local_routes(self, user_request: str, request: str, notify, source: str) -> dict | str:
+        """Fast router, then learned recipes, then the voice-noise filter. Returns a report or the request."""
         if self.fast_router:  # Instant local commands: no AI round-trip
             with telemetry.stage("instant"):
                 instant = self.fast_router.try_handle(request)

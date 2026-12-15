@@ -6,7 +6,8 @@ How it learns:
   from the sentence become slots, so "play believer on youtube" also teaches "play <anything> on youtube".
 - Being taught: "when I say good night, do lock the screen and mute" saves a shortcut phrase.
 - Being corrected: "forget that" / "that was wrong" drops the last recipe used or learned. A recipe that
-  fails twice is dropped automatically.
+  fails twice is dropped automatically. "No, I meant X" right after a reply drops what the misheard sentence
+  learned and remembers it as a shortcut for X, then does X.
 
 Replaying a recipe runs the same tools through the same registries (so risky tools still need confirmation:
 those are never learned), with no AI call. Saved to database/learned.json.
@@ -15,6 +16,7 @@ import difflib
 import json
 import re
 import threading
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -50,6 +52,8 @@ TEACH = re.compile(r"(?:when(?:ever)? i say|if i say)\s+['\"]?(.+?)['\"]?,?\s+"
 FORGET = re.compile(r"forget (?:that|it|the last (?:thing|command|one)(?: you learned| you learnt)?)|that was wrong|"
                     r"wrong (?:action|command|thing)|(?:that'?s|that is) not what i (?:wanted|meant|asked)")
 FORGET_PHRASE = re.compile(r"forget (?:the (?:shortcut|command|phrase) )?['\"]?(.+?)['\"]?")
+CORRECTION = re.compile(r"(?:(?:no|nope|not that|wrong|sorry)\s+)*(?:i (?:meant|said|asked for|wanted)|i mean)\s+(?:to\s+)?(.+)")
+CORRECTION_SECONDS = 90  # "No, I meant ..." only counts as a correction this soon after the misheard request
 LIST_LEARNED = re.compile(r"what (?:have you|did you) (?:learned?|learnt)(?: so far)?|(?:show|list) (?:me )?(?:what you(?:'ve)? learned?|"
                           r"your (?:learned|learnt) (?:commands|shortcuts))|how much have you learned")
 FASTER = re.compile(r"(?:speak|talk|say it|read)(?: a (?:bit|little))? (faster|quicker|more quickly|slower|more slowly)|"
@@ -112,6 +116,7 @@ class Learner:
         self.preferences = preferences or shared_preferences()
         self._lock = threading.Lock()
         self.last_key: str | None = None  # Recipe most recently used or learned: what "forget that" removes
+        self.last_request: tuple[str, float] | None = None  # (normalized sentence, when): what "no, I meant" corrects
         self.recipes: list[dict] = self._load()
 
     # ---------------------------------------------------------------- storage
@@ -288,6 +293,35 @@ class Learner:
         else:
             with self._lock:
                 self._save()
+
+    def note_request(self, text: str) -> None:
+        """Remember the latest request, so "no, I meant X" right after it can correct it."""
+        key = normalize(text)
+        if key:
+            self.last_request = (key, time.time())
+
+    def correction(self, text: str) -> str | None:
+        """"No, I meant open OneNote" just after "open one note": forget what the misheard sentence learned,
+        save it as a shortcut for what was meant, and return the meant request to run now. Else None."""
+        found = CORRECTION.fullmatch(normalize(text))
+        if not found or not self.last_request:
+            return None
+        previous, when = self.last_request
+        meant = found.group(1).strip()
+        original = re.search(re.escape(meant), text or "", re.IGNORECASE)  # Keep the user's casing ("OneNote")
+        meant = original.group(0) if original else meant
+        if time.time() - when > CORRECTION_SECONDS or len(meant) < 3:
+            return None
+        meant_key = normalize(meant)
+        words = previous.split()
+        # Only a sentence that can stand on its own becomes a shortcut ("play it" depends on what "it" was)
+        if (meant_key and meant_key != previous and len(previous) <= 120 and not CONTEXT_WORDS & set(words)
+                and not CORRECTION.fullmatch(previous) and not TEACH.fullmatch(previous)):
+            self._drop(previous)  # Whatever the misheard sentence did or learned was wrong
+            self._put({"key": previous, "alias": meant, "steps": [], "source": "corrected",
+                       "learned": datetime.now().isoformat(timespec="seconds")})
+            print(f"[Learner] correction: {previous!r} now means {meant!r}")
+        return meant
 
     def resolve_alias(self, text: str) -> str | None:
         """'good night' -> the command the user taught for it."""
