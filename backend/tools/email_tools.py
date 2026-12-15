@@ -32,6 +32,20 @@ def _credentials() -> tuple[str, str]:
     return address, password
 
 
+def app_password_problem() -> str:
+    """Why Gmail rejected the login, in words the user can act on (never shows the password)."""
+    password = os.getenv("GMAIL_APP_PASSWORD", "").replace(" ", "").strip()
+    reason = ("Gmail rejected the login. GMAIL_APP_PASSWORD must be a Google App Password: 16 letters, made at "
+              "myaccount.google.com/apppasswords (needs 2-Step Verification on).")
+    if len(password) != 16 or not password.isalpha():
+        reason += f" The saved one is {len(password)} characters, so it looks like a normal password, which Gmail never accepts here."
+    address = os.getenv("GMAIL_ADDRESS", "").strip().lower()
+    if address and not address.endswith(("@gmail.com", "@googlemail.com")):
+        reason += (" This is a school/work Google account: its admin may have turned off App Passwords or IMAP. "
+                   "If so, use a personal @gmail.com address instead.")
+    return reason
+
+
 def _decode(value: str | None) -> str:
     if not value:
         return ""
@@ -109,6 +123,8 @@ def _guard(func):
         except RuntimeError as error:
             return {"status": "error", "message": str(error)}
         except imaplib.IMAP4.error as error:
+            if "AUTHENTICATIONFAILED" in str(error).upper():
+                return {"status": "error", "message": app_password_problem()}
             return {"status": "error", "message": f"Gmail login/IMAP error: {error}. Check the App Password and that IMAP is enabled."}
         except ssl.SSLCertVerificationError as error:
             return {"status": "error", "message": (
