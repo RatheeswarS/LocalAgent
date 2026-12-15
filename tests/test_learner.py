@@ -185,7 +185,8 @@ def test_manager_learns_then_replays_without_claude(tmp_path):
     first = manager.handle_request("play believer on youtube")
     assert first["quiet"] and brain.calls == 2  # Planner + one agent turn ("finish" skips the [done] turn)
     second = manager.handle_request("play believer on youtube", source="voice")
-    assert second["quiet"] and brain.calls == 2  # Replayed locally
+    assert brain.calls == 2  # Replayed locally
+    assert not second["quiet"] and second["final_answer"] == "Done."  # New recipe: "Done." said aloud at first
     assert manager.history.recent()[0]["route"] == "learned"
     manager.handle_request("play thunder on youtube")
     assert brain.calls == 2 and calls[-1] == ("play", "thunder")
@@ -256,3 +257,14 @@ def test_manager_runs_the_corrected_request(tmp_path):
     assert manager.handle_request("open on note")["final_answer"] == "Opening Notepad."
     assert manager.handle_request("no, I meant open OneNote")["final_answer"] == "Opening OneNote."
     assert manager.handle_request("open on note")["final_answer"] == "Opening OneNote."  # Learned the correction
+
+
+def test_new_recipe_says_done_for_three_replays_then_goes_quiet(tmp_path):
+    regs = make_registries([])
+    learner = Learner(tmp_path / "l.json", preferences=Preferences(tmp_path / "p.json"))
+    learner.learn("open notion please", [trace("system_agent", ("open_app", {"app_name": "notion"}))], regs)
+    quiet = []
+    for _ in range(5):
+        assert learner.replay("open notion please", regs) == "Done."
+        quiet.append(learner.last_replay_quiet)
+    assert quiet == [False, False, False, True, True]

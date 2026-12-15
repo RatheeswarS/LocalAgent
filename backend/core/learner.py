@@ -53,6 +53,7 @@ FORGET = re.compile(r"forget (?:that|it|the last (?:thing|command|one)(?: you le
                     r"wrong (?:action|command|thing)|(?:that'?s|that is) not what i (?:wanted|meant|asked)")
 FORGET_PHRASE = re.compile(r"forget (?:the (?:shortcut|command|phrase) )?['\"]?(.+?)['\"]?")
 CORRECTION = re.compile(r"(?:(?:no|nope|not that|wrong|sorry)\s+)*(?:i (?:meant|said|asked for|wanted)|i mean)\s+(?:to\s+)?(.+)")
+ANNOUNCED_REPLAYS = 3  # A new recipe's first replays are confirmed aloud, then it goes quiet
 CORRECTION_SECONDS = 90  # "No, I meant ..." only counts as a correction this soon after the misheard request
 LIST_LEARNED = re.compile(r"what (?:have you|did you) (?:learned?|learnt)(?: so far)?|(?:show|list) (?:me )?(?:what you(?:'ve)? learned?|"
                           r"your (?:learned|learnt) (?:commands|shortcuts))|how much have you learned")
@@ -116,6 +117,7 @@ class Learner:
         self.preferences = preferences or shared_preferences()
         self._lock = threading.Lock()
         self.last_key: str | None = None  # Recipe most recently used or learned: what "forget that" removes
+        self.last_replay_quiet = True  # False for a new recipe's first few replays: say "Done." so mistakes get noticed
         self.last_request: tuple[str, float] | None = None  # (normalized sentence, when): what "no, I meant" corrects
         self.recipes: list[dict] = self._load()
 
@@ -281,6 +283,8 @@ class Learner:
         with self._lock:
             recipe["uses"] = recipe.get("uses", 0) + 1
             recipe["last_used"] = datetime.now().isoformat(timespec="seconds")
+            # Learned recipes run unattended: speak "Done." for the first few, so a wrong one doesn't repeat silently
+            self.last_replay_quiet = recipe["uses"] > ANNOUNCED_REPLAYS
             self.last_key = recipe["key"]
             self._save()
         print(f"[Learner] replayed instantly: {recipe['key']!r}")

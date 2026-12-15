@@ -402,7 +402,8 @@ RULES:
             with telemetry.stage("replay"):
                 replayed = self.learner.replay(request, self.registries())
             if replayed:
-                return self._local(user_request, replayed, "Learned command", notify, quiet=True)
+                return self._local(user_request, replayed, "Learned command", notify,
+                                   quiet=getattr(self.learner, "last_replay_quiet", True))
 
         if source == "voice" and is_noise(request):  # Speech-recognition junk: not worth a Claude call
             return self._local(user_request, f"Sorry, {user_title()}, I didn't catch that.", "Local reply", notify)
