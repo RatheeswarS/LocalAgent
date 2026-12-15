@@ -43,6 +43,8 @@ from backend.tools.system_tools import close_app, get_system_status, list_approv
 from backend.tools.web_tools import fetch_webpage, get_weather, news_search, web_search
 
 truststore.inject_into_ssl()  # Trust Windows certificates (antivirus/corporate HTTPS scanning)
+from backend.core.netfix import prefer_ipv4  # noqa: E402
+prefer_ipv4()
 load_dotenv()
 
 
@@ -99,6 +101,10 @@ def build_registries(reminders: ReminderStore | None = None, todos: TodoStore | 
 
     scheduler = ToolRegistry()
     scheduler.register("add_reminder", reminders.add_reminder, "Create a reminder in_minutes from now OR at 'YYYY-MM-DD HH:MM'/'HH:MM'; repeat: none|hourly|daily|weekly.")
+    scheduler.register("schedule_command", reminders.schedule_command,
+                       "Run a command automatically later, exactly as if the user said it then: open an app, a website or "
+                       "Chrome tab, a window, play something, etc. in_minutes OR at 'YYYY-MM-DD HH:MM'/'HH:MM'; "
+                       "repeat: none|hourly|daily|weekly. The command must be self-contained, e.g. 'open YouTube in Chrome'.")
     scheduler.register("set_timer", reminders.set_timer, "Start a countdown timer in minutes.")
     scheduler.register("list_reminders", reminders.list_reminders, "List upcoming reminders and timers.")
     scheduler.register("cancel_reminder", reminders.cancel_reminder, "Cancel a reminder by id.")

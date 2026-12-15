@@ -110,6 +110,11 @@ def _guard(func):
             return {"status": "error", "message": str(error)}
         except imaplib.IMAP4.error as error:
             return {"status": "error", "message": f"Gmail login/IMAP error: {error}. Check the App Password and that IMAP is enabled."}
+        except ssl.SSLCertVerificationError as error:
+            return {"status": "error", "message": (
+                f"Email connection refused: Gmail's certificate isn't trusted ({error}). An antivirus mail shield "
+                "(Avast/AVG 'Mail Shield') is intercepting the connection with its 'Untrusted Root'. Turn off IMAP/SMTP "
+                "scanning in the antivirus's Mail Shield settings; I won't skip the certificate check.")}
         except (OSError, smtplib.SMTPException) as error:
             return {"status": "error", "message": f"Email connection failed: {error}"}
     wrapper.__name__ = func.__name__

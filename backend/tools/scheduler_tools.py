@@ -79,6 +79,24 @@ class ReminderStore:
             "reminder": reminder,
         }
 
+    def schedule_command(self, command: str, in_minutes: float = 0, at: str = "", repeat: str = "none") -> dict:
+        """Run a command later as if the user said it then, e.g. 'open YouTube in Chrome' at 07:00 daily."""
+        clean = (command or "").strip()
+        if not clean:
+            return {"status": "error", "message": "The scheduled command cannot be empty."}
+        result = self.add_reminder(f"Scheduled: {clean}", in_minutes=in_minutes, at=at, repeat=repeat)
+        if result["status"] != "success":
+            return result
+        with self.store.lock:
+            items = self.store.load()
+            for item in items:
+                if item["id"] == result["reminder"]["id"]:
+                    item["command"] = clean
+                    result["reminder"] = item
+            self.store.save(items)
+        result["message"] = result["message"].replace("Reminder", "Scheduled command", 1)
+        return result
+
     def set_timer(self, minutes: float, label: str = "Timer") -> dict:
         """Start a countdown timer that alerts when it finishes."""
         return self.add_reminder(f"Timer finished: {label}", in_minutes=minutes)

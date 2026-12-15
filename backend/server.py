@@ -26,6 +26,8 @@ for _stream in (sys.stdout, sys.stderr):
 # Load secret settings from your local .env file (before anything reads them)
 load_dotenv()
 truststore.inject_into_ssl()  # Trust Windows certificates (antivirus/corporate HTTPS scanning)
+from backend.core.netfix import prefer_ipv4  # noqa: E402
+prefer_ipv4()  # IPv6 is broken on this network: don't wait ~20 s for it on every connection
 
 from backend.core.monitor import ProactiveMonitor  # noqa: E402
 from backend.core.notifications import NotificationHub  # noqa: E402
@@ -50,13 +52,14 @@ FRONTEND_FILE = Path(__file__).resolve().parent.parent / "frontend" / "index.htm
 reminders = ReminderStore()
 todos = TodoStore()
 hub = NotificationHub()
-monitor = ProactiveMonitor(hub, reminders)
+monitor = ProactiveMonitor(hub, reminders)  # run_command is set below, once Appu is built
 appu = build_appu(
     reminders=reminders,
     todos=todos,
     notify=lambda title, message: hub.push(title, message, level="reminder"),
     show_screen=lambda: hub.push("Screen share", "Opening your laptop screen.", speak=False, action="open_screen"),
 )
+monitor.run_command = lambda command: appu.handle_request(command, source="schedule")
 screen_viewer = {"last_frame": 0.0, "last_input": 0.0}
 login_guard = LoginGuard()
 voice = None

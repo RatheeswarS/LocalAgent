@@ -5,13 +5,18 @@ class SchedulerAgent(BaseAgent):
     """Creates, lists, and cancels reminders, timers, and recurring tasks."""
 
     name = "scheduler_agent"
-    description = "Set reminders and countdown timers (one-time or recurring hourly/daily/weekly), list upcoming reminders, cancel reminders."
+    description = ("Set reminders and countdown timers (one-time or recurring hourly/daily/weekly), schedule commands to run "
+                   "automatically at a time (open an app, website, Chrome tab or window, play music...), list upcoming "
+                   "reminders and scheduled commands, cancel them.")
     role = "You are Appu's Scheduler Agent. You manage reminders, timers, and recurring tasks."
     extra_rules = [
         "Convert relative times ('in 20 minutes', 'tomorrow at 9am') using the Current time above.",
         "Use add_reminder with in_minutes for relative times, or at='YYYY-MM-DD HH:MM' for clock times.",
         "Use repeat='daily', 'weekly', or 'hourly' only when the user asks for a recurring reminder.",
         "To cancel, call list_reminders first if you don't know the reminder id.",
+        "When the user wants something DONE at a time ('open Chrome at 9', 'every day at 7 play the news on YouTube', "
+        "'in 10 minutes switch to VS Code'), use schedule_command, not add_reminder. Write the command as the user would "
+        "say it, self-contained, with no 'it'/'that' (e.g. 'open the Gmail tab in Chrome', 'open Spotify').",
     ]
     max_steps = 6
 

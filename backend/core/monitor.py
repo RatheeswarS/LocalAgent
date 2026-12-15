@@ -12,7 +12,9 @@ class ProactiveMonitor:
     """Background watcher that fires reminders and warns about laptop health without being asked."""
 
     def __init__(self, hub: NotificationHub, reminders: ReminderStore,
-                 reminder_interval: float = 15, health_interval: float = 60):
+                 reminder_interval: float = 15, health_interval: float = 60, run_command=None):
+        """run_command(text) -> report: runs a scheduled command through the Manager (set by the server)."""
+        self.run_command = run_command
         self.hub = hub
         self.reminders = reminders
         self.reminder_interval = reminder_interval
@@ -47,7 +49,26 @@ class ProactiveMonitor:
 
     def check_reminders(self) -> None:
         for reminder in self.reminders.pop_due():
-            self.hub.push(f"Reminder, {user_title()}", reminder["message"], level="reminder")
+            if reminder.get("command") and self.run_command:
+                threading.Thread(target=self._run_scheduled, args=(reminder["command"],), name="appu-scheduled",
+                                 daemon=True).start()
+            else:
+                self.hub.push(f"Reminder, {user_title()}", reminder["message"], level="reminder")
+
+    def _run_scheduled(self, command: str) -> None:
+        """A scheduled command: run it like a spoken one. Say nothing if it simply worked, report problems."""
+        print(f"[Monitor] running scheduled command: {command}")
+        try:
+            report = self.run_command(command)
+        except Exception as error:
+            report = {"status": "error", "final_answer": str(error)}
+        ok = report.get("status") in {"success", "needs_confirmation"}
+        if report.get("quiet") and ok:
+            self.hub.push("Scheduled", f"Done: {command}", level="info", speak=False)
+        else:
+            self.hub.push("Scheduled" if ok else "Scheduled command failed",
+                          f"{command}: {report.get('final_answer') or 'Done.'}", level="info" if ok else "warning",
+                          speak=not ok)
 
     def _once(self, key: str, condition: bool, reset: bool) -> bool:
         """True the first time `condition` holds; re-arms only after `reset` holds."""
