@@ -12,7 +12,7 @@ from urllib.request import Request, urlopen
 from backend.core.persona import assistant_name, user_title
 from backend.tools import chrome_tabs, media_tools, tab_tools
 from backend.tools.productivity_tools import read_clipboard, read_quick_notes, save_quick_note
-from backend.tools.system_tools import APPROVED_APPS, CLOSABLE_APPS, get_system_status, open_app, open_url
+from backend.tools.system_tools import APPROVED_APPS, get_system_status, open_app, open_url, resolve_closable_app
 
 SITES = {
     "youtube": "https://www.youtube.com", "you tube": "https://www.youtube.com",
@@ -635,7 +635,7 @@ class FastRouter:
     def _close_site(self, m):
         """'close youtube' -> close that tab. Real apps ('close spotify') need confirmation: leave to the Manager."""
         name = re.sub(r"\s+(?:website|site)$", "", m.group(1).strip())
-        if name.replace(" ", "") in CLOSABLE_APPS or name in {"window", "this window", "the window", "browser", "chrome", "edge"}:
+        if resolve_closable_app(name) or name in {"window", "this window", "the window", "browser", "chrome", "edge"}:
             return None
         if name not in SITES and not re.fullmatch(r"[a-z0-9-]+(\.[a-z0-9-]+)*\.[a-z]{2,}", name):
             return None

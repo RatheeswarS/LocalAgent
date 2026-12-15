@@ -9,7 +9,7 @@ class SystemAgent(BaseAgent):
     role = "You are Appu's Windows System Control Agent for the user's laptop."
     extra_rules = [
         "When searching for files, call search_laptop_files with folder='all' once first, then give your final_answer.",
-        "Only close apps from the approved list, and only when the user asked.",
+        "Only close apps from the approved list, and only when the user asked. Approved: chrome, edge, spotify, discord, whatsapp, telegram, steam, notepad, calculator, paint, camera, vscode (Visual Studio Code).",
         "To switch to / focus / bring up an app that is already open (e.g. 'switch to VS Code'), call switch_to_window. Don't open a second copy.",
     ]
     max_steps = 10

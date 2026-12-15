@@ -79,7 +79,7 @@ def build_registries(reminders: ReminderStore | None = None, todos: TodoStore | 
     system.register("list_approved_apps", list_approved_apps, "List Windows apps Appu may open.")
     system.register("open_app", open_app, "Open an approved Windows app by friendly name.")
     system.register("switch_to_window", switch_to_window, "Bring an already-open app window to the front (e.g. 'vs code', 'whatsapp', 'file explorer', or part of its title). Never starts a new app.")
-    system.register("close_app", close_app, "Close an approved app (chrome, edge, spotify, discord, whatsapp, telegram, steam, notepad, calculator, paint, camera).", risky=True)
+    system.register("close_app", close_app, "Close an approved app (chrome, edge, spotify, discord, whatsapp, telegram, steam, notepad, calculator, paint, camera, vscode).", risky=True)
     system.register("open_url", open_url, "Open an http/https URL in the laptop browser.")
     system.register("play_on_youtube", play_on_youtube, "Play the top YouTube video for a search in the user's own Chrome (fast).")
     system.register("get_system_status", get_system_status, "Live CPU, RAM, C: disk space, and battery.")

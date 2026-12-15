@@ -33,14 +33,32 @@ CLOSABLE_APPS = {
     "whatsapp": ["whatsapp.exe", "whatsapp.root.exe"],
     "telegram": ["telegram.exe"],
     "steam": ["steam.exe"],
+    "vscode": ["code.exe"],  # Visual Studio Code (Code.exe)
+}
+# Spoken names (incl. common speech-to-text mishearings) -> CLOSABLE_APPS key.
+CLOSE_ALIASES = {
+    "vs code": "vscode",
+    "visual studio code": "vscode",
+    "code": "vscode",
+    "vsco": "vscode",
+    "escort": "vscode",
 }
 DISTRACTION_APPS = ["discord", "whatsapp", "telegram", "steam", "spotify"]
 
 
+def resolve_closable_app(app_name: str) -> str | None:
+    """Map a spoken app name to its CLOSABLE_APPS key (case-insensitive, trimmed), or None if not approved."""
+    name = " ".join((app_name or "").strip().lower().split())
+    if name in CLOSE_ALIASES:
+        return CLOSE_ALIASES[name]
+    key = name.replace(" ", "")
+    return key if key in CLOSABLE_APPS else None
+
+
 def close_app(app_name: str) -> dict:
-    """Close every window of an approved app (e.g. 'spotify', 'discord', 'chrome')."""
-    key = (app_name or "").strip().lower().replace(" ", "")
-    if key not in CLOSABLE_APPS:
+    """Close every window of an approved app (e.g. 'spotify', 'discord', 'chrome', 'vs code')."""
+    key = resolve_closable_app(app_name)
+    if key is None:
         return {
             "status": "error",
             "message": f"Blocked: '{app_name}' is not in the closable apps list.",
