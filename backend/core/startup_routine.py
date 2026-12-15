@@ -1,0 +1,74 @@
+"""Greeting + unread-Gmail briefing spoken once each time Appu starts.
+
+Steps, in order: say "Hello sir", say "I'm checking your Gmail", then brief the unread inbox
+(via the email agent's brief_unread_emails tool) or say Gmail could not be reached.
+A process-level flag under a lock makes repeated triggers in the same process a no-op.
+"""
+import threading
+from typing import Callable
+
+GREETING = "Hello sir"
+CHECKING = "I'm checking your Gmail"
+UNREACHABLE = "Sorry sir, I couldn't reach your Gmail right now."
+MAX_SPOKEN_EMAILS = 3
+
+_lock = threading.Lock()
+_has_run = False
+
+
+def _default_brief() -> dict:
+    from backend.tools.email_tools import brief_unread_emails
+    return brief_unread_emails(max_results=10)
+
+
+def summarize_brief(result: dict) -> str:
+    """Turn a brief_unread_emails result into one short spoken sentence or two."""
+    if not isinstance(result, dict) or result.get("status") != "success":
+        return UNREACHABLE
+    total = int(result.get("total_unread") or 0)
+    if total == 0:
+        return "You have no unread emails."
+    lines = [f"You have {total} unread email{'s' if total != 1 else ''}."]
+    for item in (result.get("emails") or [])[:MAX_SPOKEN_EMAILS]:
+        sender = str(item.get("from") or "someone").split("<")[0].strip().strip('"') or "someone"
+        subject = str(item.get("subject") or "no subject").strip()
+        lines.append(f"From {sender}: {subject}.")
+    return " ".join(lines)
+
+
+def run_startup_routine(speak: Callable[[str], None], brief: Callable[[], dict] = _default_brief) -> bool:
+    """Run the routine once per process. Returns False (doing nothing) if it already ran."""
+    global _has_run
+    with _lock:
+        if _has_run:
+            return False
+        _has_run = True
+    _safe_speak(speak, GREETING)
+    _safe_speak(speak, CHECKING)
+    try:
+        message = summarize_brief(brief())
+    except Exception as error:  # No internet, bad App Password, anything: never crash startup
+        print(f"[Startup] Gmail check failed: {error}")
+        message = UNREACHABLE
+    _safe_speak(speak, message)
+    return True
+
+
+def start_in_background(speak: Callable[[str], None], brief: Callable[[], dict] = _default_brief) -> threading.Thread:
+    """Run the routine off the startup path so a slow Gmail login never delays the server."""
+    thread = threading.Thread(target=run_startup_routine, args=(speak, brief), name="appu-startup-routine", daemon=True)
+    thread.start()
+    return thread
+
+
+def _safe_speak(speak: Callable[[str], None], text: str) -> None:
+    try:
+        speak(text)
+    except Exception as error:
+        print(f"[Startup] could not speak {text!r}: {error}")
+
+
+def _reset_for_tests() -> None:
+    global _has_run
+    with _lock:
+        _has_run = False

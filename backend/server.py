@@ -33,6 +33,7 @@ from backend.core.monitor import ProactiveMonitor  # noqa: E402
 from backend.core.notifications import NotificationHub  # noqa: E402
 from backend.core.persona import assistant_name, user_title, wake_word  # noqa: E402
 from backend.core.sessions import TOKEN_PREFIX, LockedOut, LoginGuard  # noqa: E402
+from backend.core import startup_routine  # noqa: E402
 from backend.tools import chrome_bridge  # noqa: E402
 from backend.main import build_appu  # noqa: E402
 from backend.tools.productivity_tools import TodoStore  # noqa: E402
@@ -105,6 +106,14 @@ def start_voice() -> None:
     hub.subscribe(speak_alert)
 
 
+def speak_startup(text: str) -> None:
+    """Startup greeting/briefing: out loud via desktop voice, or as a spoken UI alert if voice is off."""
+    if voice:
+        voice.say(text, alert=True)
+    else:
+        hub.push(assistant_name(), text, level="info")
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     chrome_bridge.write_extension_config(int(os.getenv("APPU_PORT", "8000")))
@@ -117,6 +126,7 @@ async def lifespan(_app: FastAPI):
         finally:
             UPGRADE_RESULT.unlink(missing_ok=True)
     hub.push(f"{assistant_name()} online", f"All systems operational, {user_title()}.", speak=False)
+    startup_routine.start_in_background(speak_startup)
     yield
     monitor.stop()
     if voice:
