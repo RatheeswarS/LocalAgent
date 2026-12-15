@@ -13,7 +13,7 @@ from pathlib import Path
 import psutil
 import truststore
 from dotenv import load_dotenv
-from fastapi import FastAPI, File, Header, HTTPException, Query, UploadFile
+from fastapi import FastAPI, File, Header, HTTPException, Query, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi import Request
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel
@@ -31,6 +31,7 @@ from backend.core.monitor import ProactiveMonitor  # noqa: E402
 from backend.core.notifications import NotificationHub  # noqa: E402
 from backend.core.persona import assistant_name, user_title, wake_word  # noqa: E402
 from backend.core.sessions import TOKEN_PREFIX, LockedOut, LoginGuard  # noqa: E402
+from backend.tools import chrome_bridge  # noqa: E402
 from backend.main import build_appu  # noqa: E402
 from backend.tools.productivity_tools import TodoStore  # noqa: E402
 from backend.tools.scheduler_tools import ReminderStore  # noqa: E402
@@ -103,6 +104,7 @@ def start_voice() -> None:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    chrome_bridge.write_extension_config(int(os.getenv("APPU_PORT", "8000")))
     monitor.start()
     start_voice()
     if UPGRADE_RESULT.exists():
@@ -284,6 +286,7 @@ def get_status(x_appu_pin: str | None = Header(default=None)):
         "open_todos": todos.open_count(),
         "awaiting_confirmation": appu.pending is not None,
         "voice": voice.status() if voice else {"state": "off"},
+        "chrome_extension": chrome_bridge.shared().connected(),
         "ui_version": ui_version(),
         "latest_notification_id": hub.latest_id(),
     }
@@ -335,6 +338,40 @@ def learned_rename(request: RenameRequest, x_appu_pin: str | None = Header(defau
     if result["status"] != "success":
         raise HTTPException(status_code=400, detail=result["message"])
     return result
+
+
+@app.websocket("/extension/ws")
+async def chrome_extension_socket(socket: WebSocket):
+    """Appu's Chrome extension (chrome_extension/) connects here to work inside the user's own Chrome.
+
+    Only a Chrome extension may connect (websites can't fake the Origin header), and it must send the
+    secret key from its config.js first."""
+    import asyncio
+    import secrets as _secrets
+
+    if not (socket.headers.get("origin") or "").startswith("chrome-extension://"):
+        await socket.close(code=1008)
+        return
+    await socket.accept()
+    try:
+        hello = json.loads(await asyncio.wait_for(socket.receive_text(), timeout=10))
+    except Exception:
+        await socket.close(code=1008)
+        return
+    if hello.get("type") != "hello" or not _secrets.compare_digest(str(hello.get("key", "")), chrome_bridge.bridge_key()):
+        await socket.close(code=1008)
+        return
+    bridge = chrome_bridge.shared()
+    bridge.attach(socket, asyncio.get_running_loop(), hello.get("version"))
+    try:
+        while True:
+            message = json.loads(await socket.receive_text())
+            if message.get("type") == "result":
+                bridge.deliver(message)
+    except (WebSocketDisconnect, RuntimeError, ValueError):
+        pass
+    finally:
+        bridge.detach(socket)
 
 
 @app.post("/voice/stop")

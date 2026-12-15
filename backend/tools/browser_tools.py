@@ -1,4 +1,5 @@
 import ctypes
+import os
 import queue
 import re
 import threading
@@ -42,10 +43,21 @@ def _safe_url(url: str) -> str:
     return text
 
 
-class BrowserController:
-    """Owns one Playwright Chrome session on a dedicated thread (Playwright objects are thread-bound)."""
+def separate_browser_allowed() -> bool:
+    """APPU_SEPARATE_BROWSER=on: when the Chrome extension isn't connected, fall back to Appu's own Chrome window."""
+    return os.getenv("APPU_SEPARATE_BROWSER", "off").strip().lower() in {"on", "1", "true", "yes"}
 
-    def __init__(self):
+
+class BrowserController:
+    """Browser tools. They work inside the user's own Chrome, in the current window, through Appu's Chrome
+    extension (backend/tools/chrome_bridge.py). Without the extension: pages still open in the user's Chrome
+    (default browser, new tab); reading and clicking need the extension, unless APPU_SEPARATE_BROWSER=on
+    allows Appu's separate Playwright window (one Playwright session on a dedicated thread)."""
+
+    def __init__(self, bridge=None):
+        from backend.tools import chrome_bridge
+
+        self.bridge = bridge or chrome_bridge.shared()
         self._jobs: queue.Queue = queue.Queue()
         self._thread: threading.Thread | None = None
         self._context = None
@@ -111,9 +123,24 @@ class BrowserController:
         self._page = self._context.pages[0] if self._context.pages else self._context.new_page()
         return self._page
 
+    def _own_chrome(self, action: str, timeout: float = 45, **params) -> dict | None:
+        """Run the action in the user's Chrome via the extension. None: not connected, but the separate
+        browser is allowed. Otherwise the result (an error explaining the setup when not connected)."""
+        if self.bridge.connected():
+            return self.bridge.call(action, timeout=timeout, **params)
+        if separate_browser_allowed():
+            return None
+        from backend.tools.chrome_bridge import NOT_CONNECTED
+        return {"status": "error", "message": NOT_CONNECTED}
+
     # ----- tools -----
     def browser_open(self, url: str) -> dict:
-        """Open a website in Appu's Chrome window."""
+        """Open a website in a new tab of the current Chrome window."""
+        if self.bridge.connected():
+            return self.bridge.call("open", url=_safe_url(url))
+        if not separate_browser_allowed():
+            from backend.tools.system_tools import open_url
+            return open_url(_safe_url(url))  # The user's default browser, new tab
         def job():
             page = self._page_ready()
             page.goto(_safe_url(url), wait_until="domcontentloaded", timeout=30000)
@@ -123,6 +150,8 @@ class BrowserController:
 
     def youtube_search(self, query: str) -> dict:
         """Search YouTube and list the top videos (title, channel, url)."""
+        if (own := self._own_chrome("youtube_search", query=query)) is not None:
+            return own
         def job():
             page = self._page_ready()
             page.goto(f"https://www.youtube.com/results?search_query={quote_plus(query)}", wait_until="domcontentloaded")
@@ -133,6 +162,8 @@ class BrowserController:
 
     def youtube_play(self, video: str) -> dict:
         """Play a YouTube video by URL, or by search words (plays the top result)."""
+        if (own := self._own_chrome("youtube_play", video=video)) is not None:
+            return own
         def job():
             page = self._page_ready()
             target = (video or "").strip()
@@ -152,7 +183,9 @@ class BrowserController:
         return self._call(job)
 
     def youtube_related(self) -> dict:
-        """List videos related to the one currently open in Appu's browser."""
+        """List videos related to the one currently open."""
+        if (own := self._own_chrome("youtube_related")) is not None:
+            return own
         def job():
             page = self._page_ready()
             if "youtube.com/watch" not in page.url:
@@ -170,6 +203,8 @@ class BrowserController:
             "forward": "v.currentTime += 10", "back": "v.currentTime -= 10",
         }
         key = (action or "").strip().lower()
+        if (own := self._own_chrome("video_control", action=key)) is not None:
+            return own
         def job():
             page = self._page_ready()
             if key == "next":
@@ -187,6 +222,8 @@ class BrowserController:
 
     def read_page(self) -> dict:
         """Read the title, URL, and visible text of the current page."""
+        if (own := self._own_chrome("read_page", max_text=MAX_TEXT)) is not None:
+            return own
         def job():
             page = self._page_ready()
             text = page.evaluate("() => document.body ? document.body.innerText : ''") or ""
@@ -199,6 +236,8 @@ class BrowserController:
 
     def click_text(self, text: str) -> dict:
         """Click the first visible link/button containing this text."""
+        if (own := self._own_chrome("click_text", text=text)) is not None:
+            return own
         def job():
             page = self._page_ready()
             target = page.get_by_text(text, exact=False).first
@@ -209,6 +248,8 @@ class BrowserController:
 
     def type_text(self, text: str, press_enter: bool = True) -> dict:
         """Type into the focused or first visible search/text box, optionally pressing Enter."""
+        if (own := self._own_chrome("type_text", text=text, press_enter=press_enter)) is not None:
+            return own
         def job():
             page = self._page_ready()
             box = page.locator("input[type=search], input[name=q], input[name=search_query], textarea, input[type=text]").first
@@ -222,6 +263,8 @@ class BrowserController:
 
     def go_back(self) -> dict:
         """Go back to the previous page."""
+        if (own := self._own_chrome("go_back")) is not None:
+            return own
         def job():
             page = self._page_ready()
             page.go_back(wait_until="domcontentloaded")

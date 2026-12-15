@@ -1,0 +1,117 @@
+"""Bridge to the user's own Chrome through Appu's Chrome extension (chrome_extension/).
+
+Chrome no longer allows remote debugging of the everyday profile, so a small extension does the work
+inside the user's real Chrome (with all their logins): it reads and clicks in the current tab, types,
+controls videos and opens pages in the current window. It connects to Appu over a local WebSocket
+(/extension/ws) and proves itself with a secret key written into the extension's config.js.
+
+Tools call ChromeBridge.call(action, **params) from any thread; the reply comes back as a dict.
+"""
+import asyncio
+import itertools
+import json
+import secrets
+import threading
+from concurrent.futures import Future, TimeoutError as FutureTimeout
+from pathlib import Path
+
+from backend.core import json_store
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
+EXTENSION_DIR = PROJECT_ROOT / "chrome_extension"
+
+NOT_CONNECTED = ("Appu's Chrome extension isn't connected, so I can't work inside your Chrome. "
+                 "Load the folder chrome_extension in chrome://extensions (Developer mode > Load unpacked), "
+                 "with Appu running.")
+
+
+def bridge_key() -> str:
+    """The shared secret, created once and kept in database/ (git-ignored)."""
+    path = json_store.DATA_DIR / "chrome_bridge_key.txt"
+    try:
+        key = path.read_text(encoding="utf-8").strip()
+        if len(key) >= 32:
+            return key
+    except OSError:
+        pass
+    key = secrets.token_urlsafe(32)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(key, encoding="utf-8")
+    return key
+
+
+def write_extension_config(port: int = 8000) -> None:
+    """Give the extension the key and the server address (chrome_extension/config.js is git-ignored)."""
+    config = EXTENSION_DIR / "config.js"
+    text = (f"// Written by Appu at start-up. Do not share: the key lets the extension talk to Appu.\n"
+            f"self.APPU_CONFIG = {json.dumps({'url': f'ws://127.0.0.1:{port}/extension/ws', 'key': bridge_key()})};\n")
+    try:
+        if not config.exists() or config.read_text(encoding="utf-8") != text:
+            config.write_text(text, encoding="utf-8")
+    except OSError as error:
+        print(f"[Chrome] could not write extension config: {error}")
+
+
+class ChromeBridge:
+    def __init__(self):
+        self._socket = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._pending: dict[int, Future] = {}
+        self._ids = itertools.count(1)
+        self._lock = threading.Lock()
+        self.version = None
+
+    # ----- called by the server's WebSocket endpoint (event loop thread) -----
+    def attach(self, socket, loop, version: str | None = None) -> None:
+        with self._lock:
+            self._socket, self._loop, self.version = socket, loop, version
+        print(f"[Chrome] extension connected (version {version})")
+
+    def detach(self, socket) -> None:
+        with self._lock:
+            if self._socket is not socket:
+                return
+            self._socket = None
+            pending, self._pending = self._pending, {}
+        for future in pending.values():
+            if not future.done():
+                future.set_result({"status": "error", "message": "Chrome extension disconnected."})
+        print("[Chrome] extension disconnected")
+
+    def deliver(self, message: dict) -> None:
+        with self._lock:
+            future = self._pending.pop(message.get("id"), None)
+        if future and not future.done():
+            result = message.get("result")
+            future.set_result(result if isinstance(result, dict) else {"status": "error", "message": "Bad reply from the extension."})
+
+    # ----- called by tools (any thread) -----
+    def connected(self) -> bool:
+        return self._socket is not None
+
+    def call(self, action: str, timeout: float = 30, **params) -> dict:
+        with self._lock:
+            socket, loop = self._socket, self._loop
+            if socket is None or loop is None:
+                return {"status": "error", "message": NOT_CONNECTED}
+            request_id = next(self._ids)
+            future: Future = Future()
+            self._pending[request_id] = future
+        payload = json.dumps({"id": request_id, "action": action, "params": params})
+        try:
+            asyncio.run_coroutine_threadsafe(socket.send_text(payload), loop).result(timeout=5)
+            return future.result(timeout=timeout)
+        except (FutureTimeout, TimeoutError):
+            return {"status": "error", "message": f"Chrome didn't answer '{action}' in time."}
+        except Exception as error:
+            return {"status": "error", "message": f"Chrome bridge error: {error}"}
+        finally:
+            with self._lock:
+                self._pending.pop(request_id, None)
+
+
+_bridge = ChromeBridge()
+
+
+def shared() -> ChromeBridge:
+    return _bridge

@@ -19,3 +19,5 @@ workspace/*
 logs/
 # Appu's dedicated Chrome profile (logins/cookies)
 browser_profile/
+# The Chrome extension's key (written by Appu at start-up)
+chrome_extension/config.js

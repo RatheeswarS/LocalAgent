@@ -52,6 +52,11 @@ def play_on_youtube(query: str) -> dict:
     if not found:
         return {"status": "error", "message": f"No YouTube video found for '{query}'."}
     url, title = found
+    from backend.tools import chrome_bridge
+    if chrome_bridge.shared().connected():  # Play in the current Chrome window (reuses a YouTube tab in front)
+        played = chrome_bridge.shared().call("youtube_play", video=url)
+        if played.get("status") == "success":
+            return {**played, "title": title, "url": url}
     opened = open_url(url)
     return {**opened, "title": title, "url": url}
 
@@ -128,15 +133,15 @@ def build_registries(reminders: ReminderStore | None = None, todos: TodoStore | 
     web_browser.register("close_other_chrome_tabs", close_other_chrome_tabs, "Close every tab in the front Chrome window except the current one.", risky=True)
     web_browser.register("chrome_shortcut", browser_shortcut, "Keyboard action in the user's own Chrome: new_tab, reopen_tab, next_tab, previous_tab, back, forward, reload, zoom_in, zoom_out, zoom_reset, fullscreen, scroll_down, scroll_up, top, bottom, new_window, incognito, history, downloads, bookmark.")
     web_browser.register("type_in_address_bar", type_in_address_bar, "Type a web address (or search words) into the address bar of the user's own Chrome/Edge and press Enter; current tab unless new_tab=true. javascript:/file:/data: refused.")
-    web_browser.register("browser_open", browser.browser_open, "Open a website in Appu's Chrome window.")
-    web_browser.register("youtube_search", browser.youtube_search, "Search YouTube; returns top videos.")
-    web_browser.register("youtube_play", browser.youtube_play, "Play a video by URL or by search words (top result).")
-    web_browser.register("youtube_related", browser.youtube_related, "Related videos for the video open in Appu's browser.")
-    web_browser.register("video_control", browser.video_control, "play, pause, toggle, mute, unmute, forward, back, next, fullscreen.")
-    web_browser.register("read_page", browser.read_page, "Read the current page's title, URL, and text.")
-    web_browser.register("click_text", browser.click_text, "Click a link/button by its visible text.")
-    web_browser.register("type_text", browser.type_text, "Type into the page's search/text box (Enter by default).")
-    web_browser.register("go_back", browser.go_back, "Browser back.")
+    web_browser.register("browser_open", browser.browser_open, "Open a website in a new tab of the user's current Chrome window.")
+    web_browser.register("youtube_search", browser.youtube_search, "Search YouTube in the user's current Chrome window; returns top videos.")
+    web_browser.register("youtube_play", browser.youtube_play, "Play a video by URL or by search words (top result) in the user's current Chrome window (reuses the YouTube tab if one is in front).")
+    web_browser.register("youtube_related", browser.youtube_related, "Related videos for the YouTube video open in the user's Chrome.")
+    web_browser.register("video_control", browser.video_control, "Control the video in the user's Chrome (current tab, or the tab playing sound): play, pause, toggle, mute, unmute, forward, back, next, fullscreen.")
+    web_browser.register("read_page", browser.read_page, "Read the title, URL and text of the current tab in the user's own Chrome.")
+    web_browser.register("click_text", browser.click_text, "Click a link, button, chat or list item by its visible text in the current tab of the user's own Chrome.")
+    web_browser.register("type_text", browser.type_text, "Type into the focused (or first) text box of the current tab in the user's own Chrome, e.g. a search box or a chat message box (Enter by default).")
+    web_browser.register("go_back", browser.go_back, "Go back in the current tab of the user's own Chrome.")
     web_browser.register("close_browser", browser.close_browser, "Close Appu's Chrome window.")
 
     mail = ToolRegistry()
