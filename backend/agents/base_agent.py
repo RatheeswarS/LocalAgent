@@ -2,6 +2,7 @@ import json
 import os
 from typing import Callable
 
+from backend.core import telemetry
 from backend.core.persona import assistant_name, now_text, user_title
 from backend.tools.registry import ToolRegistry
 
@@ -88,7 +89,8 @@ class BaseAgent:
 
             print(f"[{self.name} step {step}] thinking...")
             notify({"type": "thinking", "agent": self.name, "step": step})
-            response = self.brain.ask(prompt, system_prompt=system_prompt, **options)
+            with telemetry.stage(f"think:{self.name}"):
+                response = self.brain.ask(prompt, system_prompt=system_prompt, **options)
 
             if response["status"] != "success":
                 return f"Brain error: {response['message']}"
@@ -112,7 +114,8 @@ class BaseAgent:
             print(f"[{self.name} step {step}] tool: {tool_name}({arguments})")
             notify({"type": "tool", "agent": self.name, "step": step, "tool": tool_name, "arguments": arguments})
 
-            result = self.registry.execute(tool_name, arguments)
+            with telemetry.stage(f"tool:{tool_name}"):
+                result = self.registry.execute(tool_name, arguments)
             if result.get("status") == "needs_confirmation":
                 raise ConfirmationRequired(self.name, self.registry, tool_name, arguments)
 

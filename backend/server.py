@@ -83,7 +83,8 @@ def start_voice() -> None:
         print(f"[Voice] disabled, missing package: {error}")
         return
     voice = VoiceDaemon(
-        handle_command=lambda command: appu.handle_request(command, source="voice"),
+        handle_command=lambda command, timings=None: appu.handle_request(command, source="voice", timings=timings),
+        on_spoken=lambda request_id, seconds: appu.history and appu.history.annotate(request_id, speak=seconds),
         model_size=os.getenv("APPU_WHISPER_MODEL", "base.en"),
         voice=os.getenv("APPU_TTS_VOICE", "en-GB-RyanNeural"),
         command_model_size=os.getenv("APPU_WHISPER_COMMAND_MODEL", "small.en"),
@@ -271,8 +272,9 @@ def command_history(limit: int = 15, x_appu_pin: str | None = Header(default=Non
     verify_pin(x_appu_pin)
     history = appu.history
     if history is None:
-        return {"status": "success", "items": [], "summary": {"total": 0, "instant": 0, "claude": 0, "local": 0}}
-    return {"status": "success", "items": history.recent(max(1, min(int(limit), 60))), "summary": history.summary()}
+        return {"status": "success", "items": [], "summary": {"total": 0, "instant": 0, "claude": 0, "local": 0}, "usage": []}
+    return {"status": "success", "items": history.recent(max(1, min(int(limit), 60))), "summary": history.summary(),
+            "usage": history.daily_usage(7)}
 
 
 @app.post("/voice/stop")

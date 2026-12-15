@@ -601,9 +601,13 @@ def watch_stop_hotkey(on_press: Callable[[], None]) -> None:
 # ---------------------------------------------------------------- daemon
 
 class VoiceDaemon:
-    def __init__(self, handle_command: Callable[[str], dict], model_size: str = "base.en",
-                 voice: str = "en-GB-RyanNeural", show_orb: bool = True, command_model_size: str = "small.en"):
+    def __init__(self, handle_command: Callable[..., dict], model_size: str = "base.en",
+                 voice: str = "en-GB-RyanNeural", show_orb: bool = True, command_model_size: str = "small.en",
+                 on_spoken: Callable[[str, float], None] | None = None):
+        """handle_command(text) -> report. If it accepts timings=..., the speech-to-text time is passed along.
+        on_spoken(request_id, seconds) hears how long each reply took to say, for the command history."""
         self.handle_command = handle_command
+        self.on_spoken = on_spoken
         self.model_size = model_size
         self.command_model_size = command_model_size
         self._command_model = None
@@ -617,6 +621,8 @@ class VoiceDaemon:
         self._follow_up_after_speech = 0.0
         self._speaking = threading.Event()
         self._busy = threading.Event()
+        self._inflight = 0  # Commands running right now (each on its own thread)
+        self._inflight_lock = threading.Lock()
         self._speech_queue: queue.Queue = queue.Queue()
         self._speech_epoch = 0  # Bumped by stop_speaking(); queued/playing speech from older epochs is dropped
         self._unsaid = ""  # Rest of a long reply, offered with "Shall I go on?"
@@ -640,10 +646,10 @@ class VoiceDaemon:
     def stop(self):
         self._stop.set()
 
-    def say(self, text: str, limit: int = 600, alert: bool = False):
+    def say(self, text: str, limit: int = 600, alert: bool = False, request_id: str | None = None):
         """Queue text to be spoken. While asleep only alerts (reminders) are spoken, never replies."""
         if text and (alert or not self.sleeping):
-            self._speech_queue.put((self._speech_epoch, text, limit))
+            self._speech_queue.put((self._speech_epoch, text, limit, request_id))
 
     def stop_speaking(self) -> bool:
         """Cut Appu off mid-sentence and drop anything still queued to say. Running tasks keep going."""
@@ -727,16 +733,24 @@ class VoiceDaemon:
 
     def _speech_worker(self):
         while not self._stop.is_set():
-            epoch, text, limit = self._speech_queue.get()
+            epoch, text, limit, request_id = self._speech_queue.get()
             if epoch != self._speech_epoch:
                 continue
             self._speaking.set()
             self._set_state("speaking")
+            started = time.perf_counter()
             try:
                 self.speaker.say(text, should_stop=lambda: epoch != self._speech_epoch, limit=limit)
             except Exception as error:
                 log(f"speech failed: {error}")
             finally:
+                spoke = round(time.perf_counter() - started, 2)
+                log(f"timing: speaking {spoke}s")
+                if request_id and self.on_spoken:
+                    try:
+                        self.on_spoken(request_id, spoke)
+                    except Exception as error:
+                        log(f"could not record speaking time: {error}")
                 time.sleep(0.3)  # Let the room echo die down before listening again
                 self._drain_audio()
                 if self._speech_queue.empty():
@@ -825,6 +839,7 @@ class VoiceDaemon:
                 continue
 
             in_follow_up = time.time() < self.follow_up_until
+            heard_at = time.perf_counter()  # Speech-to-text time: every Whisper pass until the command is known
             text = transcribe(model, utterance)
             level = float(np.sqrt(np.mean(utterance ** 2)))
             if redact_pin(text) == text:  # Never keep a recording of the PIN being spoken
@@ -910,10 +925,11 @@ class VoiceDaemon:
                 self.say(rest, limit=4000)
                 continue
             self._unsaid = ""
-            queued = self._busy.is_set() or not self._commands.empty()
-            log(f"command{' (queued, still working on the previous one)' if queued else ''}: {command}")
+            stt_seconds = round(time.perf_counter() - heard_at, 2)
+            running = self._busy.is_set()
+            log(f"command{' (alongside the previous one)' if running else ''}: {command}  [timing: speech-to-text {stt_seconds}s]")
             threading.Thread(target=chime, daemon=True).start()  # "Got it"
-            self._commands.put(command)
+            self._commands.put((command, stt_seconds))
             self._set_state("thinking")
         stream.stop()
 
@@ -926,40 +942,67 @@ class VoiceDaemon:
             log(f"command model unavailable, using '{self.model_size}': {error}")
 
     def _command_worker(self):
-        """Run voice commands one at a time, in the order they were spoken."""
+        """Start spoken commands in the order they were heard, each on its own thread, so an instant command
+        ("pause the music") never waits behind a slow Claude task. The Manager still runs Claude requests
+        one at a time."""
         while not self._stop.is_set():
-            command = self._commands.get()
-            self._busy.set()
+            item = self._commands.get()
+            command, stt_seconds = item if isinstance(item, tuple) else (item, None)
+            with self._inflight_lock:
+                self._inflight += 1
+                self._busy.set()
             self._set_state("thinking")
-            ack = threading.Timer(3.5, self._acknowledge)  # Only fires for slow tasks
-            ack.daemon = True
-            ack.start()
+            threading.Thread(target=self._run_command, args=(command, stt_seconds), name="appu-voice-command",
+                             daemon=True).start()
+
+    def _call_handler(self, command: str, stt_seconds: float | None) -> dict:
+        if stt_seconds is not None:
             try:
-                report = self.handle_command(command)
-                reply = report.get("final_answer") or "Done."
-            except Exception as error:
-                report, reply = {}, f"I'm afraid something went wrong: {error}"
-            finally:
-                ack.cancel()
-                if self._commands.empty():
+                return self.handle_command(command, timings={"stt": stt_seconds})
+            except TypeError as error:
+                if "timings" not in str(error):
+                    raise
+        return self.handle_command(command)
+
+    def _last_running(self) -> bool:
+        """True when no other command is running or waiting (so follow-up listening and idle state apply)."""
+        with self._inflight_lock:
+            return self._inflight == 0 and self._commands.empty()
+
+    def _run_command(self, command: str, stt_seconds: float | None = None):
+        ack = threading.Timer(3.5, self._acknowledge)  # Only fires for slow tasks
+        ack.daemon = True
+        ack.start()
+        try:
+            report = self._call_handler(command, stt_seconds)
+            reply = report.get("final_answer") or "Done."
+        except Exception as error:
+            report, reply = {}, f"I'm afraid something went wrong: {error}"
+        finally:
+            ack.cancel()
+            with self._inflight_lock:
+                self._inflight -= 1
+                if self._inflight == 0 and self._commands.empty():
                     self._busy.clear()
-            log(f"reply: {reply[:200]}")
-            # After speaking, keep listening briefly without the wake word so you can reply or confirm
-            confirming = report.get("status") == "needs_confirmation"
-            if self._commands.empty():
-                self._follow_up_after_speech = 5 if confirming else 6  # 5 s to say "confirm", no wake word needed
-            if confirming:
-                self.say(reply)
-                continue
-            if report.get("quiet"):  # The action simply worked: stay silent, speak only about problems
-                self._unsaid = ""
-                if self._commands.empty():
-                    self.conversation_until = time.time() + CONVERSATION_SECONDS
-                    self._follow_up_after_speech = 0
-                    self._set_state("muted" if self.muted else "idle")
-                continue
-            spoken, self._unsaid = split_for_speech(reply)
-            self.say(f"{spoken} Shall I go on?" if self._unsaid else spoken, limit=4000)
+        log(f"reply: {reply[:200]}")
+        request_id = report.get("request_id")
+        # After speaking, keep listening briefly without the wake word so you can reply or confirm
+        confirming = report.get("status") == "needs_confirmation"
+        alone = self._last_running()
+        if alone:
+            self._follow_up_after_speech = 5 if confirming else 6  # 5 s to say "confirm", no wake word needed
+        if confirming:
+            self.say(reply, request_id=request_id)
+            return
+        if report.get("quiet"):  # The action simply worked: stay silent, speak only about problems
+            self._unsaid = ""
+            if alone:
+                self.conversation_until = time.time() + CONVERSATION_SECONDS
+                self._follow_up_after_speech = 0
+                self._set_state("muted" if self.muted else "idle")
+            return
+        spoken, self._unsaid = split_for_speech(reply)
+        self.say(f"{spoken} Shall I go on?" if self._unsaid else spoken, limit=4000, request_id=request_id)
 
     def _acknowledge(self):
         """A brief, human "on it" for slow tasks, at most once every 45 s."""

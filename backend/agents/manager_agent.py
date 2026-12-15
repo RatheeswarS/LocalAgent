@@ -5,6 +5,7 @@ import time
 from collections import deque
 
 from backend.agents.base_agent import BaseAgent, ConfirmationRequired, Emit, parse_json_object
+from backend.core import telemetry
 from backend.core.command_history import CLAUDE_CODE_TOOLS
 from backend.core.learner import is_noise
 from backend.core.pin import pin_matches, redact_pin
@@ -49,6 +50,8 @@ def _short(text: str, limit: int = MAX_TURN_CHARS) -> str:
 class ManagerAgent:
     """Central orchestrator: plans, routes to agents, gates risky actions, and remembers context."""
 
+    _pending_lock = threading.Lock()  # Guards self.pending (class-level: there is one Manager per process)
+
     def __init__(self, brain, agents: dict[str, BaseAgent], memory=None, skills=None, context_turns: int = 6,
                  fast_router=None, history=None, learner=None):
         self.brain = brain
@@ -60,7 +63,8 @@ class ManagerAgent:
         self.recent_turns: deque[tuple[str, str]] = deque(maxlen=context_turns)
         self.pending: dict | None = None
         self.fast_router = fast_router
-        self._lock = threading.Lock()
+        self._lock = threading.Lock()  # The Claude path: one planned request at a time (agents share the brain)
+        self._instant_lock = threading.Lock()  # Instant commands and replays: quick, but share router state
 
     # ---------- prompts ----------
 
@@ -121,7 +125,8 @@ RULES:
             prompt += f"{convo}\n\n"
         prompt += f"User request: {user_request}\n\nCreate the JSON execution plan:"
 
-        response = self.brain.ask(prompt, system_prompt=self.planner_prompt())
+        with telemetry.stage("plan"):
+            response = self.brain.ask(prompt, system_prompt=self.planner_prompt())
         if response["status"] != "success":
             return {"status": "error", "message": response["message"]}
 
@@ -175,10 +180,10 @@ RULES:
 
     def _handle_pending(self, user_request: str, emit) -> dict | None:
         """If a risky action is waiting, treat this message as yes/no. Returns a report or None."""
-        pending = self.pending
+        with self._pending_lock:  # Take the waiting action exactly once, even if two messages arrive together
+            pending, self.pending = self.pending, None
         if not pending:
             return None
-        self.pending = None
 
         if time.time() - pending["created"] > CONFIRMATION_TTL_SECONDS:
             return None  # Expired: treat the message as a brand-new request
@@ -199,7 +204,8 @@ RULES:
 
     def _run_confirmed(self, user_request: str, pending: dict, emit) -> dict:
         """Run the action the user just approved."""
-        result = pending["registry"].execute(pending["tool"], pending["arguments"], confirmed=True)
+        with telemetry.stage(f"tool:{pending['tool']}"):
+            result = pending["registry"].execute(pending["tool"], pending["arguments"], confirmed=True)
         ok = result.get("status") == "success"
         answer = result.get("message") or ("Done." if ok else "That didn't work.")
         if ok:
@@ -218,7 +224,8 @@ RULES:
         if convo := self.conversation_block():
             parts.append(convo)
         parts.append(instruction)
-        reply = self.brain.ask("\n\n".join(parts), system_prompt=persona_prompt())
+        with telemetry.stage("direct"):
+            reply = self.brain.ask("\n\n".join(parts), system_prompt=persona_prompt())
         if reply["status"] == "success":
             return reply["reply"], "completed"
         return f"Error: {reply['message']}", "failed"
@@ -251,7 +258,8 @@ RULES:
             "If the user only asked for actions, every action succeeded, and there's nothing they need to hear, "
             "reply with exactly [done] and nothing else."
         )
-        reply = self.brain.ask(prompt, system_prompt=persona_prompt())
+        with telemetry.stage("synthesize"):
+            reply = self.brain.ask(prompt, system_prompt=persona_prompt())
         if reply["status"] == "success" and reply["reply"].strip():
             return reply["reply"].strip()
         return "\n\n".join(s.get("output") or "" for s in subtasks)
@@ -274,25 +282,32 @@ RULES:
             "quiet": quiet,
         }
 
-    def handle_request(self, user_request: str, emit: Emit = None, source: str = "chat") -> dict:
-        """Handle one request and record how it was handled (instantly, or with the Claude brain)."""
+    def handle_request(self, user_request: str, emit: Emit = None, source: str = "chat",
+                       timings: dict | None = None) -> dict:
+        """Handle one request and record how it was handled (instantly, or with the Claude brain).
+
+        timings: stages measured before the request arrived, e.g. {"stt": 1.2} from the voice daemon."""
         started = time.time()
-        calls_before = getattr(self.brain, "calls", 0)
+        stats = telemetry.begin()  # Calls, tokens and cost of THIS request only, even while another one runs
+        for name, seconds in (timings or {}).items():
+            telemetry.record_stage(name, seconds)
         pending_tool = (self.pending or {}).get("tool")
         report = self._process(user_request, emit, source)
         if self.history is not None:
             try:
-                self._record(user_request, report, source, started, getattr(self.brain, "calls", 0) - calls_before, pending_tool)
+                report["request_id"] = self._record(user_request, report, source, started, stats, pending_tool)
             except Exception as error:  # History must never break a reply
                 print(f"[Manager] could not record history: {error}")
+        report.pop("_started_claude_code", None)
         return report
 
-    def _record(self, user_request: str, report: dict, source: str, started: float, brain_calls: int,
-                pending_tool: str | None) -> None:
+    def _record(self, user_request: str, report: dict, source: str, started: float, stats,
+                pending_tool: str | None) -> str:
+        brain_calls = stats.calls
         goal = report.get("goal") or ""
         agents = sorted({s.get("agent") for s in report.get("subtasks") or [] if s.get("agent") and s.get("agent") != "instant"})
         tools = {pending_tool} if goal == "Confirmed action" and pending_tool else set()
-        started_build = goal == "Instant command" and getattr(self.fast_router, "started_claude_code", False)
+        started_build = goal == "Instant command" and bool(report.get("_started_claude_code"))
         claude_code = bool(tools & CLAUDE_CODE_TOOLS) or started_build
         if goal in {"Instant command", "Local reply"}:
             route = "instant"
@@ -302,7 +317,11 @@ RULES:
             route = "confirmation"
         else:
             route = "claude" if brain_calls else "local"
-        self.history.add({
+        timings = stats.timings()
+        seconds = round(time.time() - started, 1)
+        timings["total"] = round(seconds + timings.get("stt", 0.0), 2)
+        print(f"[Manager] timings: {', '.join(f'{k} {v}s' for k, v in timings.items())}")
+        return self.history.add({
             "command": _short(redact_pin(user_request), 160),
             "reply": _short(report.get("final_answer") or "", 200),
             "source": source,
@@ -312,7 +331,10 @@ RULES:
             "claude_code": claude_code,
             "agents": agents,
             "status": report.get("status", "success"),
-            "seconds": round(time.time() - started, 1),
+            "seconds": seconds,
+            "models": sorted(stats.models),
+            "usage": stats.usage() if brain_calls else {},
+            "timings": timings,
         })
 
     def registries(self) -> dict:
@@ -327,148 +349,166 @@ RULES:
     def _process(self, user_request: str, emit: Emit = None, source: str = "chat") -> dict:
         """Answer locally when possible (instant rules, learned recipes); otherwise plan with the Claude brain."""
         notify = emit or (lambda event: None)
-        with self._lock:  # One request at a time: agents share the brain and the laptop
-            confirmed = self._handle_pending(user_request, notify)
-            if confirmed:
-                return confirmed
+        # Everything local runs straight away, never waiting behind a slow Claude task ("pause the music"
+        # while a browser task is still thinking). Only the Claude path below takes the Manager lock.
+        confirmed = self._handle_pending(user_request, notify)
+        if confirmed:
+            return confirmed
 
-            request = user_request  # May be rewritten by a shortcut the user taught ("good night" -> ...)
-            if self.learner:
-                meta = self.learner.handle_meta(user_request)
-                if meta:
-                    return self._local(user_request, meta[0], "Local reply", notify, quiet=meta[1])
-                alias = self.learner.resolve_alias(user_request)
-                if alias:
-                    print(f"[Learner] shortcut: {user_request!r} -> {alias!r}")
-                    request = alias
+        with self._instant_lock:
+            local = self._try_local(user_request, notify, source)
+        if isinstance(local, dict):
+            return local
+        request = local  # Possibly rewritten by a shortcut the user taught ("good night" -> ...)
 
-            if self.fast_router:  # Instant local commands: no AI round-trip
+        with self._lock:  # One Claude request at a time: agents share the brain and the laptop
+            return self._run_with_claude(request, notify)
+
+    def _try_local(self, user_request: str, notify, source: str) -> dict | str:
+        """A finished report when the request can be handled without Claude, else the request to plan."""
+        request = user_request
+        if self.learner:
+            meta = self.learner.handle_meta(user_request)
+            if meta:
+                return self._local(user_request, meta[0], "Local reply", notify, quiet=meta[1])
+            alias = self.learner.resolve_alias(user_request)
+            if alias:
+                print(f"[Learner] shortcut: {user_request!r} -> {alias!r}")
+                request = alias
+
+        if self.fast_router:  # Instant local commands: no AI round-trip
+            with telemetry.stage("instant"):
                 instant = self.fast_router.try_handle(request)
-                if instant:
-                    return self._local(user_request, instant, "Instant command", notify,
-                                       quiet=getattr(self.fast_router, "last_quiet", False))
+            if instant:
+                report = self._local(user_request, instant, "Instant command", notify,
+                                     quiet=getattr(self.fast_router, "last_quiet", False))
+                report["_started_claude_code"] = bool(getattr(self.fast_router, "started_claude_code", False))
+                return report
 
-            if self.learner:  # Something Claude already worked out once: replay it with no AI call
+        if self.learner:  # Something Claude already worked out once: replay it with no AI call
+            with telemetry.stage("replay"):
                 replayed = self.learner.replay(request, self.registries())
-                if replayed:
-                    return self._local(user_request, replayed, "Learned command", notify, quiet=True)
+            if replayed:
+                return self._local(user_request, replayed, "Learned command", notify, quiet=True)
 
-            if source == "voice" and is_noise(request):  # Speech-recognition junk: not worth a Claude call
-                return self._local(user_request, f"Sorry, {user_title()}, I didn't catch that.", "Local reply", notify)
+        if source == "voice" and is_noise(request):  # Speech-recognition junk: not worth a Claude call
+            return self._local(user_request, f"Sorry, {user_title()}, I didn't catch that.", "Local reply", notify)
+        return request
 
-            user_request = request
-            print(f"\n[Manager] Planning: {redact_pin(user_request)}")
-            notify({"type": "planning"})
-            memory_context = self.memory.load_context() if self.memory else ""
-            skills_catalog = self.skills.load_catalog() if self.skills else ""
+    def _run_with_claude(self, user_request: str, notify) -> dict:
+        """Plan with the Claude brain, run each subtask's agent, and combine the results."""
+        print(f"\n[Manager] Planning: {redact_pin(user_request)}")
+        notify({"type": "planning"})
+        memory_context = self.memory.load_context() if self.memory else ""
+        skills_catalog = self.skills.load_catalog() if self.skills else ""
 
-            plan_result = self.create_plan(user_request, memory_context, skills_catalog)
-            if plan_result["status"] != "success":
-                return {"status": "error", "final_answer": plan_result["message"], "subtasks": [], "goal": None}
+        plan_result = self.create_plan(user_request, memory_context, skills_catalog)
+        if plan_result["status"] != "success":
+            return {"status": "error", "final_answer": plan_result["message"], "subtasks": [], "goal": None}
 
-            plan = plan_result["plan"]
-            subtasks = plan["subtasks"]
-            skill_name = plan.get("skill")
-            skill_text = self.skills.get_skill(skill_name) if self.skills else None
-            notify({
-                "type": "plan",
-                "goal": plan.get("goal"),
-                "skill": skill_name if skill_text else None,
-                "subtasks": [{"id": s["id"], "agent": s.get("agent"), "instruction": s.get("instruction", "")} for s in subtasks],
-            })
+        plan = plan_result["plan"]
+        subtasks = plan["subtasks"]
+        skill_name = plan.get("skill")
+        skill_text = self.skills.get_skill(skill_name) if self.skills else None
+        notify({
+            "type": "plan",
+            "goal": plan.get("goal"),
+            "skill": skill_name if skill_text else None,
+            "subtasks": [{"id": s["id"], "agent": s.get("agent"), "instruction": s.get("instruction", "")} for s in subtasks],
+        })
 
-            convo = self.conversation_block()
-            completed_results: list[str] = []
-            traces: list[tuple[str, list[dict]]] = []  # Tool calls per agent, for the Learner
-            confirmation: ConfirmationRequired | None = None
+        convo = self.conversation_block()
+        completed_results: list[str] = []
+        traces: list[tuple[str, list[dict]]] = []  # Tool calls per agent, for the Learner
+        confirmation: ConfirmationRequired | None = None
 
-            for subtask in subtasks:
-                agent_name = subtask.get("agent")
-                instruction = subtask.get("instruction", "")
-                subtask["status"] = "running"
-                notify({"type": "subtask", "id": subtask["id"], "agent": agent_name, "status": "running"})
-                print(f"[Manager] Subtask {subtask['id']} -> {agent_name}: {instruction}")
+        for subtask in subtasks:
+            agent_name = subtask.get("agent")
+            instruction = subtask.get("instruction", "")
+            subtask["status"] = "running"
+            notify({"type": "subtask", "id": subtask["id"], "agent": agent_name, "status": "running"})
+            print(f"[Manager] Subtask {subtask['id']} -> {agent_name}: {instruction}")
 
-                full_instruction = instruction
-                if skill_text:
-                    full_instruction = f"Follow this skill playbook closely:\n{skill_text}\n\nYour current task:\n{full_instruction}"
-                if completed_results:
-                    full_instruction = "Results from earlier subtasks:\n" + "\n".join(completed_results) + f"\n\n{full_instruction}"
-                if convo and agent_name in self.agents:
-                    full_instruction = f"{convo}\n\n{full_instruction}"
+            full_instruction = instruction
+            if skill_text:
+                full_instruction = f"Follow this skill playbook closely:\n{skill_text}\n\nYour current task:\n{full_instruction}"
+            if completed_results:
+                full_instruction = "Results from earlier subtasks:\n" + "\n".join(completed_results) + f"\n\n{full_instruction}"
+            if convo and agent_name in self.agents:
+                full_instruction = f"{convo}\n\n{full_instruction}"
 
-                status = "completed"
-                if agent_name in self.agents:
-                    try:
-                        output = self.agents[agent_name].run(full_instruction, emit=notify)
-                        traces.append((agent_name, list(getattr(self.agents[agent_name], "last_trace", None) or [])))
-                    except ConfirmationRequired as request:
-                        confirmation = request
-                        output = "Waiting for user confirmation."
-                        status = "awaiting_confirmation"
-                elif agent_name == "direct" and plan.get("reply") and len(subtasks) == 1:
-                    output = str(plan["reply"]).strip()  # Planner already answered: skip a second AI call
-                elif agent_name == "direct":
-                    output, status = self._run_direct(full_instruction, memory_context)
-                elif agent_name == "memory":
-                    if self.memory:
-                        saved = self.memory.save_fact(instruction)
-                        output, status = saved["message"], ("completed" if saved["status"] == "success" else "failed")
-                    else:
-                        output, status = "Memory store is not connected.", "failed"
-                elif agent_name == "skill_creator":
-                    output, status = self._run_skill_creator(instruction)
-                elif agent_name == "unsupported":
-                    output = f"I can't do that yet, {user_title()}: {instruction}"
+            status = "completed"
+            if agent_name in self.agents:
+                try:
+                    output = self.agents[agent_name].run(full_instruction, emit=notify)
+                    traces.append((agent_name, list(getattr(self.agents[agent_name], "last_trace", None) or [])))
+                except ConfirmationRequired as request:
+                    confirmation = request
+                    output = "Waiting for user confirmation."
+                    status = "awaiting_confirmation"
+            elif agent_name == "direct" and plan.get("reply") and len(subtasks) == 1:
+                output = str(plan["reply"]).strip()  # Planner already answered: skip a second AI call
+            elif agent_name == "direct":
+                output, status = self._run_direct(full_instruction, memory_context)
+            elif agent_name == "memory":
+                if self.memory:
+                    saved = self.memory.save_fact(instruction)
+                    output, status = saved["message"], ("completed" if saved["status"] == "success" else "failed")
                 else:
-                    output, status = f"Unknown agent '{agent_name}'.", "failed"
+                    output, status = "Memory store is not connected.", "failed"
+            elif agent_name == "skill_creator":
+                output, status = self._run_skill_creator(instruction)
+            elif agent_name == "unsupported":
+                output = f"I can't do that yet, {user_title()}: {instruction}"
+            else:
+                output, status = f"Unknown agent '{agent_name}'.", "failed"
 
-                subtask["status"] = status
-                subtask["output"] = output
-                completed_results.append(f"Subtask {subtask['id']} ({agent_name}) output:\n{output}")
-                notify({"type": "subtask", "id": subtask["id"], "agent": agent_name, "status": status})
-
-                if confirmation:
-                    break
+            subtask["status"] = status
+            subtask["output"] = output
+            completed_results.append(f"Subtask {subtask['id']} ({agent_name}) output:\n{output}")
+            notify({"type": "subtask", "id": subtask["id"], "agent": agent_name, "status": status})
 
             if confirmation:
-                description = self.describe_action(confirmation.tool, confirmation.arguments, user_request)
-                self.pending = {
-                    "registry": confirmation.registry,
-                    "tool": confirmation.tool,
-                    "arguments": confirmation.arguments,
-                    "agent": confirmation.agent_name,
-                    "description": description,
-                    "created": time.time(),
-                    "needs_pin": confirmation.registry.needs_pin(confirmation.tool),
-                }
-                for remaining in subtasks:
-                    if remaining["status"] == "pending":
-                        remaining["status"] = "skipped"
-                if self.pending["needs_pin"]:
-                    answer = f"Shall I {description}, {user_title()}? Say your PIN to confirm."
-                else:
-                    answer = f"Shall I {description}, {user_title()}? Say confirm."
-                notify({"type": "confirm", "message": answer})
-                return self._finish(user_request, answer, plan.get("goal"), subtasks, skill_name if skill_text else None,
-                                    status="needs_confirmation")
+                break
 
-            ran = [s for s in subtasks if s["status"] != "skipped"]
-            if all(is_done_marker(s.get("output")) and s["status"] == "completed" for s in ran):
-                final_answer = "[done]"  # Every step was an action that simply worked: nothing to say
-            elif len(ran) == 1:
-                final_answer = ran[0]["output"] or "Done."
+        if confirmation:
+            description = self.describe_action(confirmation.tool, confirmation.arguments, user_request)
+            self.pending = {
+                "registry": confirmation.registry,
+                "tool": confirmation.tool,
+                "arguments": confirmation.arguments,
+                "agent": confirmation.agent_name,
+                "description": description,
+                "created": time.time(),
+                "needs_pin": confirmation.registry.needs_pin(confirmation.tool),
+            }
+            for remaining in subtasks:
+                if remaining["status"] == "pending":
+                    remaining["status"] = "skipped"
+            if self.pending["needs_pin"]:
+                answer = f"Shall I {description}, {user_title()}? Say your PIN to confirm."
             else:
-                notify({"type": "synthesizing"})
-                final_answer = self.synthesize(user_request, ran)
-            quiet = is_done_marker(final_answer) and all(s["status"] == "completed" for s in ran)
-            if self.learner and traces:
-                self._learn(user_request, ran, traces, quiet and not skill_text)
-            if is_done_marker(final_answer):
-                final_answer = "Done."
+                answer = f"Shall I {description}, {user_title()}? Say confirm."
+            notify({"type": "confirm", "message": answer})
+            return self._finish(user_request, answer, plan.get("goal"), subtasks, skill_name if skill_text else None,
+                                status="needs_confirmation")
 
-            return self._finish(user_request, final_answer, plan.get("goal"), subtasks,
-                                skill_name if skill_text else None, quiet=quiet)
+        ran = [s for s in subtasks if s["status"] != "skipped"]
+        if all(is_done_marker(s.get("output")) and s["status"] == "completed" for s in ran):
+            final_answer = "[done]"  # Every step was an action that simply worked: nothing to say
+        elif len(ran) == 1:
+            final_answer = ran[0]["output"] or "Done."
+        else:
+            notify({"type": "synthesizing"})
+            final_answer = self.synthesize(user_request, ran)
+        quiet = is_done_marker(final_answer) and all(s["status"] == "completed" for s in ran)
+        if self.learner and traces:
+            self._learn(user_request, ran, traces, quiet and not skill_text)
+        if is_done_marker(final_answer):
+            final_answer = "Done."
+
+        return self._finish(user_request, final_answer, plan.get("goal"), subtasks,
+                            skill_name if skill_text else None, quiet=quiet)
 
 
     def _learn(self, user_request: str, ran: list[dict], traces: list, replayable: bool) -> None:

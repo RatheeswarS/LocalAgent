@@ -86,12 +86,26 @@ class ClaudeCLIProvider:
             return {
                 "status": "error",
                 "message": data.get("result", "Unknown Claude CLI error."),
+                **usage_of(data),
             }
 
         return {
             "status": "success",
             "reply": data.get("result", ""),
+            **usage_of(data),
         }
+
+
+def usage_of(data: dict) -> dict:
+    """Tokens, cost and models from the CLI's JSON result, so every request's real cost can be recorded."""
+    usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+    models = data.get("modelUsage") if isinstance(data.get("modelUsage"), dict) else {}
+    return {
+        "usage": {key: int(usage.get(key) or 0) for key in (
+            "input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")},
+        "cost_usd": float(data.get("total_cost_usd") or 0.0),
+        "models": sorted(models),
+    }
 
 
 # Self-test: verify multi-line prompts and system prompts work cleanly on Windows

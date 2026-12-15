@@ -204,6 +204,13 @@
     .tag.claude { color: #b48cff; border: 1px solid #b48cff; }
     .tag.local { color: var(--cyan); border: 1px solid var(--cyan-dim); }
     .tag.fail { color: var(--red); border: 1px solid var(--red); }
+    .cmd-row .timings { font-size: 0.62rem; color: var(--muted); opacity: 0.85; }
+    /* ---------- Claude usage: tokens and cost per day ---------- */
+    .usage-table { width: 100%; border-collapse: collapse; font-size: 0.7rem; font-variant-numeric: tabular-nums; }
+    .usage-table th { color: var(--muted); font-weight: 600; text-align: right; padding: 2px 4px; }
+    .usage-table th:first-child, .usage-table td:first-child { text-align: left; }
+    .usage-table td { text-align: right; padding: 2px 4px; border-top: 1px solid var(--line); }
+    .usage-table tr.today td { color: var(--cyan); }
     .quick-actions { display: flex; flex-wrap: wrap; gap: 6px; }
     .chip {
       padding: 6px 10px;
@@ -450,6 +457,16 @@
           <button type="button" data-filter="claude">Claude</button>
         </div>
         <div id="command-list" class="list"><div class="empty">No commands yet.</div></div>
+      </section>
+
+      <section class="hud-card">
+        <h3>Claude usage</h3>
+        <div id="usage-today" class="cmd-summary"></div>
+        <table class="usage-table" aria-label="Claude usage per day">
+          <thead><tr><th>Day</th><th>Requests</th><th>Calls</th><th>Tokens in</th><th>Tokens out</th><th>Cost</th></tr></thead>
+          <tbody id="usage-rows"></tbody>
+        </table>
+        <div id="usage-models" class="meta"></div>
       </section>
 
       <section class="hud-card">
@@ -1472,7 +1489,26 @@
           fail.textContent = "failed";
           meta.appendChild(fail);
         }
+        const usage = item.usage || {};
+        if (item.brain_calls && (usage.input_tokens || usage.output_tokens)) {
+          const cost = document.createElement("span");
+          const tokens = (usage.input_tokens || 0) + (usage.cache_read_tokens || 0) + (usage.cache_write_tokens || 0);
+          cost.textContent = `${formatTokens(tokens)} in · ${formatTokens(usage.output_tokens || 0)} out · ${formatCost(usage.cost_usd)}`;
+          meta.appendChild(cost);
+        }
+        if (item.models && item.models.length) {
+          const models = document.createElement("span");
+          models.textContent = item.models.map((m) => m.replace(/^claude-/, "")).join(", ");
+          meta.appendChild(models);
+        }
         row.append(text, meta);
+        const stages = Object.entries(item.timings || {}).filter(([name]) => name !== "total");
+        if (stages.length) {
+          const timings = document.createElement("div");
+          timings.className = "timings";
+          timings.textContent = stages.map(([name, secs]) => `${name} ${secs}s`).join(" · ");
+          row.appendChild(timings);
+        }
         list.appendChild(row);
       }
     }
@@ -1497,7 +1533,50 @@
           summary.appendChild(pill);
         });
         renderCommands();
+        renderUsage(data.usage || []);
       } catch { /* offline: keep the last list */ }
+    }
+    function formatTokens(n) { return n >= 1000 ? `${(n / 1000).toFixed(n >= 10000 ? 0 : 1)}k` : String(n || 0); }
+    function formatCost(usd) { return `$${(usd || 0).toFixed((usd || 0) < 1 ? 3 : 2)}`; }
+    function renderUsage(days) {
+      const today = days[0] || {};
+      const pills = $("usage-today");
+      pills.replaceChildren();
+      const inTokens = (d) => (d.input_tokens || 0) + (d.cache_read_tokens || 0) + (d.cache_write_tokens || 0);
+      [["Today", formatCost(today.cost_usd)], ["Claude requests", today.claude_requests || 0], ["Calls", today.calls || 0],
+       ["Tokens", formatTokens(inTokens(today) + (today.output_tokens || 0))]].forEach(([label, value]) => {
+        const pill = document.createElement("span");
+        pill.className = "pill";
+        pill.append(`${label} `);
+        const b = document.createElement("b");
+        b.textContent = value;
+        pill.appendChild(b);
+        pills.appendChild(pill);
+      });
+      const rows = $("usage-rows");
+      rows.replaceChildren();
+      days.forEach((d, i) => {
+        const tr = document.createElement("tr");
+        if (i === 0) tr.className = "today";
+        const label = i === 0 ? "Today" : new Date(`${d.date}T12:00:00`).toLocaleDateString([], { weekday: "short", day: "numeric" });
+        [label, d.requests || 0, d.calls || 0, formatTokens(inTokens(d)), formatTokens(d.output_tokens || 0), formatCost(d.cost_usd)].forEach((v) => {
+          const td = document.createElement("td");
+          td.textContent = v;
+          tr.appendChild(td);
+        });
+        rows.appendChild(tr);
+      });
+      // Per-model success over the week: compare e.g. Haiku for tool steps against the default model
+      const models = {};
+      days.forEach((d) => Object.entries(d.models || {}).forEach(([name, m]) => {
+        models[name] = models[name] || { requests: 0, failed: 0 };
+        models[name].requests += m.requests || 0;
+        models[name].failed += m.failed || 0;
+      }));
+      $("usage-models").textContent = Object.keys(models).length
+        ? "7 days by model: " + Object.entries(models).map(([name, m]) =>
+            `${name.replace(/^claude-/, "")} ${m.requests} req, ${Math.round(100 * (m.requests - m.failed) / Math.max(1, m.requests))}% ok`).join(" · ")
+        : "";
     }
     document.querySelectorAll(".cmd-filter button").forEach((button) => button.addEventListener("click", () => {
       commandFilter = button.dataset.filter;
