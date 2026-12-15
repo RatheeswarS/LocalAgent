@@ -325,6 +325,19 @@
     .folder-pills { display: flex; gap: 8px; overflow-x: auto; padding-bottom: 2px; }
     .pill { padding: 6px 12px; border-radius: 999px; border: 1px solid var(--line); background: #071120; color: var(--muted); font-size: 0.8rem; cursor: pointer; white-space: nowrap; }
     .pill.active { border-color: var(--cyan); color: var(--cyan); background: rgba(62, 224, 255, 0.1); }
+    /* ---------- Learned: recipes and shortcuts Appu worked out, with rename and delete ---------- */
+    #learned-view { overflow-y: auto; padding: 14px; gap: 12px; }
+    .learned-head { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+    .learned-row { display: flex; flex-direction: column; gap: 4px; padding: 8px 10px; border-radius: 8px;
+      background: rgba(8, 18, 34, 0.6); border-left: 3px solid var(--green); }
+    .learned-row.shortcut, .learned-row.correction { border-left-color: var(--cyan); }
+    .learned-row.failing { border-left-color: var(--amber); }
+    .learned-row .phrase { color: var(--text); font-size: 0.86rem; word-break: break-word; }
+    .learned-row .does { color: var(--muted); font-size: 0.7rem; font-family: ui-monospace, monospace; word-break: break-word; }
+    .learned-row .cmd-meta { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; font-size: 0.66rem; color: var(--muted); }
+    .learned-row .actions { margin-left: auto; display: flex; gap: 4px; }
+    .learned-row .actions button { font-size: 0.66rem; padding: 2px 8px; }
+    .learned-row .actions .danger { color: var(--red); border-color: var(--red); }
     #file-list { flex: 1; overflow-y: auto; padding: 14px; display: flex; flex-direction: column; gap: 10px; }
     .file-card { background: rgba(14, 27, 48, 0.85); border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; display: flex; justify-content: space-between; align-items: center; gap: 12px; }
     .file-info { min-width: 0; flex: 1; }
@@ -408,6 +421,7 @@
     <button id="tab-chat" class="mode-tab active" type="button">Chat</button>
     <button id="tab-hud" class="mode-tab tab-hud" type="button">Systems</button>
     <button id="tab-files" class="mode-tab" type="button">Files</button>
+    <button id="tab-learned" class="mode-tab" type="button">Learned</button>
     <button id="tab-screen" class="mode-tab" type="button">Screen</button>
   </nav>
 
@@ -527,6 +541,24 @@
         </div>
       </div>
       <div id="file-list"><div class="empty-state">Select a folder or search to view laptop files.</div></div>
+    </section>
+    <!-- LEARNED VIEW -->
+    <section id="learned-view" class="view hidden">
+      <div class="learned-head">
+        <div id="learned-summary" class="cmd-summary"></div>
+        <button id="learned-refresh" class="chip" type="button">Refresh</button>
+      </div>
+      <section class="hud-card">
+        <h3>Most used this week</h3>
+        <div class="meta">Recipes used 3+ times in 7 days: candidates for a built-in instant command.</div>
+        <div id="learned-top" class="list"></div>
+      </section>
+      <div class="cmd-filter" role="group" aria-label="Filter learned">
+        <button type="button" class="active" data-lfilter="all">All</button>
+        <button type="button" data-lfilter="recipes">From Claude</button>
+        <button type="button" data-lfilter="shortcuts">Shortcuts</button>
+      </div>
+      <div id="learned-list" class="list"><div class="empty">Nothing learned yet.</div></div>
     </section>
     <!-- SCREEN VIEW -->
     <section id="screen-view" class="view hidden">
@@ -1005,15 +1037,118 @@
 
     /* ---------- Tabs ---------- */
     function showTab(name) {
-      for (const [tab, view, key] of [[tabChat, chatView, "chat"], [tabHud, hudView, "hud"], [tabFiles, filesView, "files"], [$("tab-screen"), $("screen-view"), "screen"]]) {
+      for (const [tab, view, key] of [[tabChat, chatView, "chat"], [tabHud, hudView, "hud"], [tabFiles, filesView, "files"], [$("tab-screen"), $("screen-view"), "screen"], [$("tab-learned"), $("learned-view"), "learned"]]) {
         tab.classList.toggle("active", key === name);
         view.classList.toggle("hidden", key !== name);
       }
       if (name === "chat") msgInput.focus();
       if (name === "files" && !filesLoadedOnce) { filesLoadedOnce = true; loadFolder(activeFolder); }
       if (name === "screen") startScreen(); else stopScreen();
+      if (name === "learned") loadLearned();
     }
     $("tab-screen").addEventListener("click", () => showTab("screen"));
+    $("tab-learned").addEventListener("click", () => showTab("learned"));
+
+    /* ---------- Learned: what Appu replays without Claude ---------- */
+    let learnedItems = [], learnedFilter = "all";
+    const LEARNED_KIND = { recipe: "From Claude", pattern: "From Claude · any value", shortcut: "Shortcut you taught", correction: "Correction" };
+    async function learnedFetch(url, options = {}) {
+      const pin = getPin();
+      if (!pin) { showLock("Please unlock first."); return null; }
+      const res = await fetch(url, { ...options, headers: { "Content-Type": "application/json", "X-Appu-Pin": pin, ...(options.headers || {}) } });
+      if (res.status === 401) { showLock("Session locked. Please re-enter your PIN."); return null; }
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) { showToast({ title: "Learned", message: data.detail || "That didn't work.", level: "warning" }); return null; }
+      return data;
+    }
+    function learnedWhen(iso) { return iso ? new Date(iso).toLocaleDateString([], { day: "numeric", month: "short" }) : "never"; }
+    function learnedRow(item, compact = false) {
+      const row = document.createElement("div");
+      const failing = item.fails > 0 && item.fails >= item.uses;
+      row.className = `learned-row ${item.kind}${failing ? " failing" : ""}`;
+      const phrase = document.createElement("div");
+      phrase.className = "phrase";
+      phrase.textContent = `"${item.key}"`;
+      const does = document.createElement("div");
+      does.className = "does";
+      does.textContent = item.does;
+      const meta = document.createElement("div");
+      meta.className = "cmd-meta";
+      const kind = document.createElement("span");
+      kind.className = "tag local";
+      kind.textContent = LEARNED_KIND[item.kind] || item.kind;
+      const stats = document.createElement("span");
+      stats.textContent = compact ? `${item.uses_week} this week` :
+        `used ${item.uses}× · ${item.uses_week} this week · failed ${item.fails}× · learned ${learnedWhen(item.learned)} · last ${learnedWhen(item.last_used)}`;
+      meta.append(kind, stats);
+      if (!compact) {
+        const actions = document.createElement("span");
+        actions.className = "actions";
+        const rename = document.createElement("button");
+        rename.className = "chip"; rename.type = "button"; rename.textContent = "Rename";
+        rename.addEventListener("click", async () => {
+          const phraseText = prompt("New phrase that should trigger this:", item.key);
+          if (!phraseText || phraseText.trim() === item.key) return;
+          if (await learnedFetch("/learned/rename", { method: "POST", body: JSON.stringify({ key: item.key, new_phrase: phraseText }) })) loadLearned();
+        });
+        const del = document.createElement("button");
+        del.className = "chip danger"; del.type = "button"; del.textContent = "Delete";
+        del.addEventListener("click", async () => {
+          if (!confirm(`Forget "${item.key}"? Next time Claude will work it out afresh.`)) return;
+          if (await learnedFetch(`/learned?key=${encodeURIComponent(item.key)}`, { method: "DELETE" })) loadLearned();
+        });
+        actions.append(rename, del);
+        meta.appendChild(actions);
+      }
+      row.append(phrase, does, meta);
+      return row;
+    }
+    function renderLearned() {
+      const list = $("learned-list");
+      list.replaceChildren();
+      const items = learnedItems.filter((i) => learnedFilter === "all" ||
+        (learnedFilter === "shortcuts" ? ["shortcut", "correction"].includes(i.kind) : ["recipe", "pattern"].includes(i.kind)));
+      if (!items.length) {
+        const empty = document.createElement("div");
+        empty.className = "empty";
+        empty.textContent = learnedItems.length ? "Nothing in this filter." : "Nothing learned yet. Actions Claude handles once become instant next time.";
+        return list.appendChild(empty);
+      }
+      items.forEach((item) => list.appendChild(learnedRow(item)));
+    }
+    async function loadLearned() {
+      const data = await learnedFetch("/learned");
+      if (!data) return;
+      learnedItems = data.items || [];
+      const s = data.summary || {};
+      const summary = $("learned-summary");
+      summary.replaceChildren();
+      [["Recipes", s.learned], ["Shortcuts", s.shortcuts], ["Replays", s.replays]].forEach(([label, value]) => {
+        const pill = document.createElement("span");
+        pill.className = "pill";
+        pill.append(`${label} `);
+        const b = document.createElement("b");
+        b.textContent = value ?? 0;
+        pill.appendChild(b);
+        summary.appendChild(pill);
+      });
+      const top = $("learned-top");
+      top.replaceChildren();
+      if (!(data.top_week || []).length) {
+        const empty = document.createElement("div");
+        empty.className = "empty";
+        empty.textContent = "No recipe used 3+ times this week yet.";
+        top.appendChild(empty);
+      }
+      (data.top_week || []).forEach((item) => top.appendChild(learnedRow(item, true)));
+      renderLearned();
+    }
+    $("learned-refresh").addEventListener("click", loadLearned);
+    document.querySelectorAll("[data-lfilter]").forEach((button) => button.addEventListener("click", () => {
+      learnedFilter = button.dataset.lfilter;
+      document.querySelectorAll("[data-lfilter]").forEach((b) => b.classList.toggle("active", b === button));
+      renderLearned();
+    }));
 
     /* ---------- Live laptop screen ---------- */
     let screenLive = false, screenUrl = null;
@@ -1586,9 +1721,9 @@
             `${name.replace(/^claude-/, "")} ${m.requests} req, ${Math.round(100 * (m.requests - m.failed) / Math.max(1, m.requests))}% ok`).join(" · ")
         : "";
     }
-    document.querySelectorAll(".cmd-filter button").forEach((button) => button.addEventListener("click", () => {
+    document.querySelectorAll("[data-filter]").forEach((button) => button.addEventListener("click", () => {
       commandFilter = button.dataset.filter;
-      document.querySelectorAll(".cmd-filter button").forEach((b) => b.classList.toggle("active", b === button));
+      document.querySelectorAll("[data-filter]").forEach((b) => b.classList.toggle("active", b === button));
       renderCommands();
     }));
 

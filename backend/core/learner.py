@@ -17,7 +17,7 @@ import json
 import re
 import threading
 import time
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from backend.core import json_store
@@ -283,6 +283,7 @@ class Learner:
         with self._lock:
             recipe["uses"] = recipe.get("uses", 0) + 1
             recipe["last_used"] = datetime.now().isoformat(timespec="seconds")
+            recipe["used_on"] = (recipe.get("used_on") or [])[-59:] + [date.today().isoformat()]  # For "top this week"
             # Learned recipes run unattended: speak "Done." for the first few, so a wrong one doesn't repeat silently
             self.last_replay_quiet = recipe["uses"] > ANNOUNCED_REPLAYS
             self.last_key = recipe["key"]
@@ -400,6 +401,72 @@ class Learner:
                 return f"I'll listen out for {', '.join(added)}.", False
             return None
         return None
+
+    # ---------------------------------------------------------------- the web UI's Learned tab
+    @staticmethod
+    def _describe_steps(recipe: dict) -> str:
+        if recipe.get("alias"):
+            return f"→ {recipe['alias']}"
+        values = recipe.get("values") or []
+        parts = []
+        for step in recipe.get("steps", []):
+            args = ", ".join(
+                f"{name}=<{values[v['slot']] if v['slot'] < len(values) else 'slot'}>" if isinstance(v, dict) and "slot" in v
+                else f"{name}={v!r}" for name, v in step.get("args", {}).items())
+            parts.append(f"{step['tool']}({args})")
+        return "; ".join(parts)
+
+    def list_recipes(self) -> list[dict]:
+        """Every recipe and shortcut, most used first."""
+        week_ago = (date.today() - timedelta(days=7)).isoformat()
+        with self._lock:
+            recipes = list(self.recipes)
+        items = [{
+            "key": r["key"],
+            "kind": "shortcut" if r.get("source") == "taught" else "correction" if r.get("source") == "corrected"
+                    else "pattern" if r.get("pattern") else "recipe",
+            "does": self._describe_steps(r),
+            "uses": r.get("uses", 0),
+            "uses_week": sum(1 for d in r.get("used_on") or [] if d >= week_ago),
+            "fails": r.get("fails", 0),
+            "learned": r.get("learned"),
+            "last_used": r.get("last_used"),
+        } for r in recipes]
+        return sorted(items, key=lambda i: (-i["uses"], i["key"]))
+
+    def top_this_week(self, limit: int = 5, min_uses: int = 3) -> list[dict]:
+        """Recipes used most in the last 7 days: candidates for a hand-written instant rule in the fast router."""
+        week = [i for i in self.list_recipes() if i["kind"] in {"recipe", "pattern"} and i["uses_week"] >= min_uses]
+        return sorted(week, key=lambda i: -i["uses_week"])[:limit]
+
+    def delete(self, key: str) -> bool:
+        return self._drop(key)
+
+    def rename(self, key: str, new_phrase: str) -> dict:
+        """Change the sentence that triggers a recipe or shortcut. Returns {"status", "message"}."""
+        new_key = normalize(new_phrase)
+        if len(new_key) < 2:
+            return {"status": "error", "message": "The new phrase is too short."}
+        with self._lock:
+            recipe = next((r for r in self.recipes if r["key"] == key), None)
+            clash = any(r["key"] == new_key for r in self.recipes) and new_key != key
+        if recipe is None:
+            return {"status": "error", "message": f"Nothing learned for \"{key}\"."}
+        if clash:
+            return {"status": "error", "message": f"\"{new_key}\" is already learned. Delete that one first."}
+        renamed = {k: v for k, v in recipe.items() if k not in {"pattern", "values"}}
+        renamed["key"] = new_key
+        if recipe.get("pattern"):  # Put the remembered values back, then re-make slots from the new sentence
+            values = recipe.get("values") or []
+            renamed["steps"] = [{**step, "args": {
+                name: (values[v["slot"]] if isinstance(v, dict) and "slot" in v and v["slot"] < len(values) else v)
+                for name, v in step["args"].items()}} for step in recipe["steps"]]
+            pattern = self._template(new_key, renamed["steps"])
+            if pattern:
+                renamed["pattern"], renamed["steps"], renamed["values"] = pattern
+        self._drop(key)
+        self._put(renamed)
+        return {"status": "success", "message": f"Renamed to \"{new_key}\"."}
 
     def summary(self) -> dict:
         return {"learned": sum(1 for r in self.recipes if not r.get("alias")),

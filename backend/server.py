@@ -300,6 +300,43 @@ def command_history(limit: int = 15, x_appu_pin: str | None = Header(default=Non
             "usage": history.daily_usage(7)}
 
 
+class RenameRequest(BaseModel):
+    key: str
+    new_phrase: str
+
+
+def require_learner():
+    if appu.learner is None:
+        raise HTTPException(status_code=404, detail="Local learning is off.")
+    return appu.learner
+
+
+@app.get("/learned")
+def learned_list(x_appu_pin: str | None = Header(default=None)):
+    """Everything Appu learned locally (recipes, shortcuts, corrections), and this week's most used recipes."""
+    verify_pin(x_appu_pin)
+    learner = require_learner()
+    return {"status": "success", "items": learner.list_recipes(), "top_week": learner.top_this_week(),
+            "summary": learner.summary()}
+
+
+@app.delete("/learned")
+def learned_delete(key: str = Query(..., min_length=1), x_appu_pin: str | None = Header(default=None)):
+    verify_pin(x_appu_pin)
+    if not require_learner().delete(key):
+        raise HTTPException(status_code=404, detail="Nothing learned with that phrase.")
+    return {"status": "success"}
+
+
+@app.post("/learned/rename")
+def learned_rename(request: RenameRequest, x_appu_pin: str | None = Header(default=None)):
+    verify_pin(x_appu_pin)
+    result = require_learner().rename(request.key, request.new_phrase)
+    if result["status"] != "success":
+        raise HTTPException(status_code=400, detail=result["message"])
+    return result
+
+
 @app.post("/voice/stop")
 def voice_stop(x_appu_pin: str | None = Header(default=None)):
     """Silence the laptop voice mid-reply (the HUD reactor's tap-to-stop). Running tasks keep going."""

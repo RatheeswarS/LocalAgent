@@ -268,3 +268,40 @@ def test_new_recipe_says_done_for_three_replays_then_goes_quiet(tmp_path):
         assert learner.replay("open notion please", regs) == "Done."
         quiet.append(learner.last_replay_quiet)
     assert quiet == [False, False, False, True, True]
+
+
+# ---------------------------------------------------------------- Learned tab: list, rename, delete, top this week
+
+def test_list_rename_and_delete(tmp_path):
+    calls = []
+    regs = make_registries(calls)
+    learner = Learner(tmp_path / "l.json", preferences=Preferences(tmp_path / "p.json"))
+    learner.learn("play believer on youtube", [trace("browser_agent", ("youtube_play", {"video": "believer"}))], regs)
+    items = learner.list_recipes()
+    assert items[0]["kind"] == "pattern" and items[0]["does"] == "youtube_play(video=<believer>)"
+    # Renaming a pattern keeps it general when the slot value is still in the new sentence
+    assert learner.rename("play believer on youtube", "put believer on youtube")["status"] == "success"
+    assert learner.replay("put thunder on youtube", regs) == "Done." and calls[-1] == ("play", "thunder")
+    assert learner.rename("missing", "x y")["status"] == "error"
+    assert learner.delete("put believer on youtube") and learner.list_recipes() == []
+
+
+def test_rename_without_slot_value_becomes_fixed(tmp_path):
+    calls = []
+    regs = make_registries(calls)
+    learner = Learner(tmp_path / "l.json", preferences=Preferences(tmp_path / "p.json"))
+    learner.learn("play believer on youtube", [trace("browser_agent", ("youtube_play", {"video": "believer"}))], regs)
+    learner.rename("play believer on youtube", "my workout song")
+    assert learner.replay("my workout song", regs) == "Done." and calls[-1] == ("play", "believer")
+
+
+def test_top_this_week(tmp_path):
+    regs = make_registries([])
+    learner = Learner(tmp_path / "l.json", preferences=Preferences(tmp_path / "p.json"))
+    learner.learn("open notion please", [trace("system_agent", ("open_app", {"app_name": "notion"}))], regs)
+    learner.learn("open spotify please", [trace("system_agent", ("open_app", {"app_name": "spotify"}))], regs)
+    for _ in range(4):
+        learner.replay("open notion please", regs)
+    learner.replay("open spotify please", regs)
+    top = learner.top_this_week()
+    assert [i["key"] for i in top] == ["open notion"] and top[0]["uses_week"] == 4
