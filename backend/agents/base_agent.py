@@ -39,7 +39,7 @@ class BaseAgent:
     description = "Generic specialist agent."
     role = "You are one of Appu's specialist agents."
     extra_rules: list[str] = []
-    max_steps = 10
+    max_steps = 20
 
     def __init__(self, brain, registry: ToolRegistry, max_steps: int | None = None):
         self.brain = brain
