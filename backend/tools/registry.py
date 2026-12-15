@@ -1,6 +1,13 @@
 import inspect
 import json
+import os
 from typing import Any, Callable
+
+
+def confirmations_enabled() -> bool:
+    """APPU_CONFIRMATIONS=off in .env: risky and PIN-protected tools run straight away, without asking."""
+    return os.getenv("APPU_CONFIRMATIONS", "on").strip().lower() not in {"off", "0", "false", "no"}
+
 
 RiskRule = bool | Callable[[dict], bool]
 
@@ -60,7 +67,9 @@ class ToolRegistry:
         lines = []
         for name, info in self._tools.items():
             sig = self._signature_text(info["func"])
-            note = " [needs the user's PIN]" if info.get("pin") else " [needs user confirmation]" if info["risky"] is True else ""
+            note = ""
+            if confirmations_enabled():
+                note = " [needs the user's PIN]" if info.get("pin") else " [needs user confirmation]" if info["risky"] is True else ""
             lines.append(f"- {name}({sig}): {info['description']}{note}")
         return "\n".join(lines)
 
@@ -84,7 +93,7 @@ class ToolRegistry:
 
         args = arguments if isinstance(arguments, dict) else {}
 
-        if not confirmed and self.is_risky(name, args):
+        if not confirmed and confirmations_enabled() and self.is_risky(name, args):
             return {
                 "status": "needs_confirmation",
                 "tool": name,

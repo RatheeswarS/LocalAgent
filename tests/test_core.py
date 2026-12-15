@@ -275,3 +275,17 @@ def test_save_skill_validates(tmp_path, monkeypatch):
     assert loader.save_skill("existing", good)["status"] == "error"
     assert loader.save_skill("my_routine", good)["status"] == "success"
     assert "my_routine" in loader.list_skills()
+
+
+def test_confirmations_off_runs_risky_and_pin_tools_directly(monkeypatch):
+    from backend.tools.registry import ToolRegistry
+
+    registry = ToolRegistry()
+    registry.register("close_app", lambda app_name: {"status": "success"}, "close", risky=True)
+    registry.register("edit_user_file", lambda: {"status": "success"}, "edit", pin=True)
+    assert registry.execute("close_app", {"app_name": "x"})["status"] == "needs_confirmation"
+    monkeypatch.setenv("APPU_CONFIRMATIONS", "off")
+    assert registry.execute("close_app", {"app_name": "x"})["status"] == "success"
+    assert registry.execute("edit_user_file", {})["status"] == "success"
+    assert "needs" not in registry.describe()
+    assert registry.is_risky("close_app")  # Still risky: the Learner never replays it unattended
