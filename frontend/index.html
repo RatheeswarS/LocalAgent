@@ -606,7 +606,8 @@
     let lastNotificationId = null;
     let pollTimers = [];
 
-    function getPin() { return sessionStorage.getItem("appu_pin"); }
+    // The PIN is checked once; the server then hands back a session token (valid 7 days) that is sent instead.
+    function getPin() { return localStorage.getItem("appu_token"); }
 
     function setVoiceStatus(text = "") {
       voiceStatus.textContent = text;
@@ -952,7 +953,8 @@
       wakeEnabled = false; updateWakeToggle(); pauseWake();
       pollTimers.forEach(clearInterval); pollTimers = [];
       if (typeof stopScreen === "function") stopScreen();
-      sessionStorage.removeItem("appu_pin");
+      localStorage.removeItem("appu_token");
+      sessionStorage.removeItem("appu_pin");  // Left over from older versions that stored the PIN itself
       pinInput.value = "";
       pinError.textContent = message;
       lockScreen.classList.remove("hidden");
@@ -968,13 +970,15 @@
 
     async function checkPin(pin) {
       const res = await fetch("/verify", { method: "POST", headers: { "X-Appu-Pin": pin } });
-      return res.ok;
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.token) localStorage.setItem("appu_token", data.token);
+      return { ok: res.ok, message: res.status === 429 ? data.detail : "Access denied." };
     }
 
     async function verifyStoredPin() {
       const savedPin = getPin();
       if (!savedPin) return showLock();
-      try { (await checkPin(savedPin)) ? hideLock() : showLock(); }
+      try { (await checkPin(savedPin)).ok ? hideLock() : showLock(); }
       catch { showLock("Cannot reach the server."); }
     }
 
@@ -983,17 +987,21 @@
       const enteredPin = pinInput.value.trim();
       pinError.textContent = "Verifying...";
       try {
-        if (await checkPin(enteredPin)) {
-          sessionStorage.setItem("appu_pin", enteredPin);
+        const result = await checkPin(enteredPin);
+        if (result.ok) {
           hideLock();
         } else {
-          pinError.textContent = "Access denied.";
+          pinError.textContent = result.message;
           pinInput.value = "";
         }
       } catch { pinError.textContent = "Cannot reach the server."; }
     });
 
-    lockBtn.addEventListener("click", () => showLock("Locked."));
+    lockBtn.addEventListener("click", () => {
+      const token = getPin();
+      if (token) fetch("/logout", { method: "POST", headers: { "X-Appu-Pin": token } }).catch(() => {});
+      showLock("Locked.");
+    });
 
     /* ---------- Tabs ---------- */
     function showTab(name) {

@@ -5,7 +5,6 @@ import os
 # console window-close event unless this is set before those libraries load.
 os.environ.setdefault("FOR_DISABLE_CONSOLE_CTRL_HANDLER", "1")
 import queue
-import secrets
 import sys
 import threading
 from contextlib import asynccontextmanager
@@ -31,6 +30,7 @@ truststore.inject_into_ssl()  # Trust Windows certificates (antivirus/corporate 
 from backend.core.monitor import ProactiveMonitor  # noqa: E402
 from backend.core.notifications import NotificationHub  # noqa: E402
 from backend.core.persona import assistant_name, user_title, wake_word  # noqa: E402
+from backend.core.sessions import TOKEN_PREFIX, LockedOut, LoginGuard  # noqa: E402
 from backend.main import build_appu  # noqa: E402
 from backend.tools.productivity_tools import TodoStore  # noqa: E402
 from backend.tools.scheduler_tools import ReminderStore  # noqa: E402
@@ -57,6 +57,7 @@ appu = build_appu(
     show_screen=lambda: hub.push("Screen share", "Opening your laptop screen.", speak=False, action="open_screen"),
 )
 screen_viewer = {"last_frame": 0.0, "last_input": 0.0}
+login_guard = LoginGuard()
 voice = None
 
 
@@ -126,14 +127,26 @@ class ChatRequest(BaseModel):
 
 
 def verify_pin(x_appu_pin: str | None) -> None:
-    """Block any request that does not include the exact secret PIN."""
+    """Allow a request only with a valid session token (from /verify) or the exact PIN.
+
+    The X-Appu-Pin header carries either. A wrong PIN counts towards the lockout (5 tries, then 15 minutes);
+    an expired or unknown token does not, so an old browser tab polling in the background can't lock you out.
+    """
     if not APPU_PIN:
         raise HTTPException(
             status_code=500,
             detail="APPU_PIN is not set in your .env file.",
         )
-    if not x_appu_pin or not secrets.compare_digest(x_appu_pin, APPU_PIN):
-        raise HTTPException(status_code=401, detail="Invalid PIN. Access denied.")
+    if login_guard.token_valid(x_appu_pin):
+        return
+    if x_appu_pin and x_appu_pin.startswith(TOKEN_PREFIX):
+        raise HTTPException(status_code=401, detail="Session expired. Please enter your PIN again.")
+    try:
+        if login_guard.try_pin(x_appu_pin, APPU_PIN):
+            return
+    except LockedOut as locked:
+        raise HTTPException(status_code=429, detail=str(locked), headers={"Retry-After": str(locked.seconds)})
+    raise HTTPException(status_code=401, detail="Invalid PIN. Access denied.")
 
 
 def public_report(report: dict) -> dict:
@@ -174,9 +187,19 @@ def health_check():
 
 @app.post("/verify")
 def check_pin(x_appu_pin: str | None = Header(default=None)):
-    """Let the webpage check if the user entered the right PIN."""
+    """Check the PIN once and hand back a session token (valid 7 days) to send instead of the PIN."""
     verify_pin(x_appu_pin)
-    return {"status": "unlocked"}
+    if login_guard.token_valid(x_appu_pin):
+        return {"status": "unlocked", "token": x_appu_pin}
+    token, expires = login_guard.issue_token()
+    return {"status": "unlocked", "token": token, "expires": int(expires)}
+
+
+@app.post("/logout")
+def logout(x_appu_pin: str | None = Header(default=None)):
+    """Forget this device's session token."""
+    login_guard.revoke(x_appu_pin)
+    return {"status": "logged_out"}
 
 
 @app.post("/chat")
