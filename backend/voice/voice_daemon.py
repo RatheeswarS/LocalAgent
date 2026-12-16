@@ -25,9 +25,6 @@ from backend.core.pin import redact_pin, spoken_digits
 SAMPLE_RATE = 16000
 CONVERSATION_SECONDS = 15  # After Appu replies, instructions work without saying "Appu" for this long
 FRAME = 480  # 30 ms
-MIC_SILENT = ("I can't hear anything from the microphone. Check the microphone mute key, "
-              "or restart the laptop if it just woke from sleep.")
-MIC_REOPEN_SECONDS = 30
 
 def log(message: str) -> None:
     from backend.core.pin import redact_pin
@@ -277,32 +274,6 @@ def is_continue_command(command: str) -> bool:
 
 
 # ---------------------------------------------------------------- VAD
-
-class DeadMicDetector:
-    """Spots a microphone that delivers pure digital silence (hardware mic-mute key on, or the Intel Smart Sound
-    mic stuck after the laptop wakes from sleep). A real, open mic always picks up some room noise (~1e-3)."""
-
-    SILENT_LEVEL = 1e-5
-
-    def __init__(self, seconds: float = 8):
-        self.limit = int(seconds * SAMPLE_RATE / FRAME)
-        self.silent_frames = 0
-        self.dead = False
-
-    def feed(self, frame: np.ndarray) -> str | None:
-        """Returns 'dead' once when the mic goes silent, 'alive' once when sound comes back, else None."""
-        if float(np.max(np.abs(frame))) > self.SILENT_LEVEL:
-            self.silent_frames = 0
-            if self.dead:
-                self.dead = False
-                return "alive"
-            return None
-        self.silent_frames += 1
-        if not self.dead and self.silent_frames >= self.limit:
-            self.dead = True
-            return "dead"
-        return None
-
 
 class UtteranceSegmenter:
     """Adaptive energy VAD: feed 30 ms frames, get back complete utterances as float32 arrays."""
@@ -846,8 +817,6 @@ class VoiceDaemon:
         if self.command_model_size and self.command_model_size != self.model_size:
             threading.Thread(target=self._load_command_model, args=(WhisperModel,), daemon=True).start()
 
-        dead_mic = DeadMicDetector()
-        next_reopen = 0.0
         while not self._stop.is_set():
             try:
                 frame, during_speech = self._audio.get(timeout=0.5)
@@ -855,23 +824,6 @@ class VoiceDaemon:
                 if self.state == "listening" and time.time() > self.follow_up_until and not self._busy.is_set():
                     self._set_state("idle")
                 continue
-            mic_change = dead_mic.feed(frame)
-            if mic_change == "dead":
-                self.error = MIC_SILENT
-                log(f"WARNING: {MIC_SILENT}")
-                self.say(f"Sir, {MIC_SILENT[0].lower()}{MIC_SILENT[1:]}", alert=True)
-                next_reopen = time.time() + MIC_REOPEN_SECONDS
-            elif mic_change == "alive":
-                self.error = None
-                log("microphone is picking up sound again.")
-            if dead_mic.dead and time.time() >= next_reopen:  # Reopening often revives a mic stuck after sleep
-                next_reopen = time.time() + MIC_REOPEN_SECONDS
-                try:
-                    stream.stop()
-                    stream.close()
-                    stream = open_microphone(sd, on_audio)
-                except Exception as error:
-                    log(f"could not reopen the microphone: {error}")
             if during_speech:
                 if not barge_active:
                     barge_active = True

@@ -1,20 +1,31 @@
 // Appu Bridge: lets Appu work inside your own Chrome (current window, your logins).
 // Connects to Appu on this laptop only (ws://127.0.0.1), authenticated with the key in config.js.
-importScripts("config.js");
-
 const VERSION = chrome.runtime.getManifest().version;
 let socket = null;
 let keepAlive = null;
 
-function connect() {
-  if (!self.APPU_CONFIG || (socket && socket.readyState <= 1)) return;
+// config.js is re-read from disk on every connect, so a new key written by Appu works without reloading the extension.
+async function loadConfig() {
   try {
-    socket = new WebSocket(self.APPU_CONFIG.url);
+    const text = await (await fetch(chrome.runtime.getURL("config.js"), { cache: "no-store" })).text();
+    const match = text.match(/APPU_CONFIG\s*=\s*(\{.*\})\s*;?/s);
+    return match ? JSON.parse(match[1]) : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+async function connect() {
+  if (socket && socket.readyState <= 1) return;
+  const config = await loadConfig();
+  if (!config || (socket && socket.readyState <= 1)) return;
+  try {
+    socket = new WebSocket(config.url);
   } catch (e) {
     return;
   }
   socket.onopen = () => {
-    socket.send(JSON.stringify({ type: "hello", key: self.APPU_CONFIG.key, version: VERSION }));
+    socket.send(JSON.stringify({ type: "hello", key: config.key, version: VERSION }));
     clearInterval(keepAlive);
     // Regular traffic keeps the extension's service worker alive while Appu is connected (Chrome 116+)
     keepAlive = setInterval(() => socket && socket.readyState === 1 && socket.send('{"type":"ping"}'), 20000);

@@ -207,14 +207,17 @@ def unread_via_chrome(max_results: int = 30, wait_seconds: float = 0) -> dict:
     wanted = os.getenv("GMAIL_ADDRESS", "").strip().lower()
     account = wanted or "Gmail"
     if not bridge.connected():
-        return {"status": "error", "message": NOT_SIGNED_IN.format(account=account)}
+        return {"status": "error", "message": "Gmail isn't reachable: there is no working App Password, and "
+                + chrome_bridge.not_connected_reason()}
     for slot in range(CHROME_ACCOUNT_SLOTS):
         reply = bridge.call("gmail_feed", timeout=20, account_index=slot)
         if reply.get("status") != "success":
+            print(f"[Email] Chrome Gmail slot u/{slot}: {reply.get('message')} (HTTP {reply.get('http_status')})", flush=True)
             if "Unknown action" in str(reply.get("message", "")):
                 return {"status": "error", "message": "The Appu Bridge extension is out of date: reload it at chrome://extensions."}
             break  # No more signed-in accounts
         feed = parse_gmail_feed(str(reply.get("xml", "")))
+        print(f"[Email] Chrome Gmail slot u/{slot}: signed in as {feed['account'] or '(unknown)'}", flush=True)
         if wanted and feed["account"] != wanted:
             continue
         limit = max(1, min(int(max_results), BRIEF_MAX_EMAILS))

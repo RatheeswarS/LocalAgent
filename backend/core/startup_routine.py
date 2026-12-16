@@ -13,7 +13,7 @@ GREETING = "Hello sir"
 CHECKING = "I'm checking your Gmail"
 UNREACHABLE = "Sorry sir, I couldn't reach your Gmail right now."
 MAX_SPOKEN_EMAILS = 3
-CHROME_WAIT_SECONDS = 20  # The Chrome extension reconnects a few seconds after Appu starts
+CHROME_WAIT_SECONDS = 75  # At boot Chrome opens after Appu, and the extension retries every 30 s
 
 _lock = threading.Lock()
 _has_run = False

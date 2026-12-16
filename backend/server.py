@@ -372,6 +372,7 @@ async def chrome_extension_socket(socket: WebSocket):
         await socket.close(code=1008)
         return
     if hello.get("type") != "hello" or not _secrets.compare_digest(str(hello.get("key", "")), chrome_bridge.bridge_key()):
+        chrome_bridge.note_rejected()
         await socket.close(code=1008)
         return
     bridge = chrome_bridge.shared()

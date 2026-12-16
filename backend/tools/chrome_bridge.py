@@ -52,6 +52,23 @@ def write_extension_config(port: int = 8000) -> None:
         print(f"[Chrome] could not write extension config: {error}")
 
 
+KEY_REJECTED = ("Appu's Chrome extension is running with an old key. Open chrome://extensions and click the "
+                "reload button on Appu Bridge.")
+_rejected = False
+
+
+def note_rejected() -> None:
+    """The extension connected with the wrong key (e.g. after the key was rotated): log it once, remember it."""
+    global _rejected
+    if not _rejected:
+        print(f"[Chrome] extension turned away: {KEY_REJECTED}", flush=True)
+    _rejected = True
+
+
+def not_connected_reason() -> str:
+    return KEY_REJECTED if _rejected else NOT_CONNECTED
+
+
 class ChromeBridge:
     def __init__(self):
         self._socket = None
@@ -65,6 +82,8 @@ class ChromeBridge:
     def attach(self, socket, loop, version: str | None = None) -> None:
         with self._lock:
             self._socket, self._loop, self.version = socket, loop, version
+        global _rejected
+        _rejected = False
         print(f"[Chrome] extension connected (version {version})")
 
     def detach(self, socket) -> None:
@@ -93,7 +112,7 @@ class ChromeBridge:
         with self._lock:
             socket, loop = self._socket, self._loop
             if socket is None or loop is None:
-                return {"status": "error", "message": NOT_CONNECTED}
+                return {"status": "error", "message": not_connected_reason()}
             request_id = next(self._ids)
             future: Future = Future()
             self._pending[request_id] = future

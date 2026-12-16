@@ -14,6 +14,7 @@ LOG_DIR = PROJECT_ROOT / "logs"
 LOG_FILE = LOG_DIR / "appu.log"
 PID_FILE = LOG_DIR / "appu.pid"
 UPGRADE_RESULT = LOG_DIR / "upgrade_result.json"
+STOPPED_FLAG = LOG_DIR / "appu.stopped"  # Set by "stop": the autostart watchdog leaves Appu off until next boot
 
 HOST = "127.0.0.1"
 PORT = 8000
@@ -38,8 +39,21 @@ def read_saved_pid() -> int | None:
         return None
 
 
-def start_appu() -> None:
-    """Launch Appu silently in the background with output logged to logs/appu.log."""
+def stopped_on_purpose() -> bool:
+    """True if Appu was stopped with "stop" since the laptop last booted."""
+    try:
+        return STOPPED_FLAG.stat().st_mtime > psutil.boot_time()
+    except OSError:
+        return False
+
+
+def start_appu(auto: bool = False) -> None:
+    """Launch Appu silently in the background with output logged to logs/appu.log.
+    auto=True is the logon/watchdog task: it respects a deliberate "stop" made since boot."""
+    if auto and stopped_on_purpose():
+        print("Appu was stopped on purpose; not auto-starting until the next boot.")
+        return
+    STOPPED_FLAG.unlink(missing_ok=True)
     if is_server_listening():
         print(f"Appu is already running on http://{HOST}:{PORT}")
         return
@@ -93,6 +107,8 @@ def start_appu() -> None:
 
 def stop_appu() -> None:
     """Stop the background Appu server safely."""
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    STOPPED_FLAG.touch()
     pid = read_saved_pid()
     if pid is None:
         if is_server_listening():
@@ -184,7 +200,7 @@ if __name__ == "__main__":
         restart_appu(target)
         sys.exit(0)
     if command == "start":
-        start_appu()
+        start_appu(auto="--auto" in sys.argv)
     elif command == "stop":
         stop_appu()
     elif command == "status":
