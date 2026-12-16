@@ -1,7 +1,9 @@
 """Greeting + unread-Gmail briefing spoken once each time Appu starts.
 
-Steps, in order: say "Hello sir", say "I'm checking your Gmail", then brief the unread inbox
-(via the email agent's brief_unread_emails tool) or say Gmail could not be reached.
+Steps, in order: say "Hello sir. I'm checking your Gmail" (one utterance, so Appu is talking for as short a time
+as possible), then brief the unread inbox (via the email agent's brief_unread_emails tool) or say why Gmail could
+not be reached. Without a usable Google App Password (school/work accounts often can't make one), the unread
+inbox is read through the user's signed-in Chrome instead.
 A process-level flag under a lock makes repeated triggers in the same process a no-op.
 """
 import threading
@@ -11,13 +13,16 @@ GREETING = "Hello sir"
 CHECKING = "I'm checking your Gmail"
 UNREACHABLE = "Sorry sir, I couldn't reach your Gmail right now."
 MAX_SPOKEN_EMAILS = 3
+CHROME_WAIT_SECONDS = 20  # The Chrome extension reconnects a few seconds after Appu starts
 
 _lock = threading.Lock()
 _has_run = False
 
 
 def _default_brief() -> dict:
-    from backend.tools.email_tools import brief_unread_emails
+    from backend.tools.email_tools import app_password_looks_wrong, brief_unread_emails, unread_via_chrome
+    if app_password_looks_wrong():  # No usable App Password (e.g. a school account): read Gmail through Chrome
+        return unread_via_chrome(max_results=10, wait_seconds=CHROME_WAIT_SECONDS)
     return brief_unread_emails(max_results=10)
 
 
@@ -43,8 +48,7 @@ def run_startup_routine(speak: Callable[[str], None], brief: Callable[[], dict] 
         if _has_run:
             return False
         _has_run = True
-    _safe_speak(speak, GREETING)
-    _safe_speak(speak, CHECKING)
+    _safe_speak(speak, f"{GREETING}. {CHECKING}.")
     try:
         message = summarize_brief(brief())
     except Exception as error:  # No internet, bad App Password, anything: never crash startup

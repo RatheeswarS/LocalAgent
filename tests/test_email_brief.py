@@ -1,6 +1,15 @@
 from email.message import EmailMessage
 
+import pytest
+
 from backend.tools import email_tools
+
+
+@pytest.fixture(autouse=True)
+def app_password(monkeypatch):
+    """A valid-looking App Password, so these tests use IMAP (not the Chrome fallback) whatever .env holds."""
+    monkeypatch.setenv("GMAIL_ADDRESS", "me@gmail.com")
+    monkeypatch.setenv("GMAIL_APP_PASSWORD", "abcdefghijklmnop")
 
 
 def _message(sender: str, subject: str, body: str) -> EmailMessage:
@@ -71,8 +80,8 @@ def test_brief_unread_emails_reports_missing_setup(monkeypatch):
 
     result = email_tools.brief_unread_emails()
 
-    assert result["status"] == "error"
-    assert "not set up" in result["message"]
+    assert result["status"] == "error"  # No App Password and no Chrome extension connected in tests
+    assert "App Password" in result["message"] and "Chrome" in result["message"]
 
 
 def test_brief_tool_registered_for_email_agent(tmp_path):

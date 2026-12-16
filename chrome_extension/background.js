@@ -218,6 +218,18 @@ async function handle(action, p) {
     return { status: "success", title: tab.title, url: tab.url };
   }
 
+  if (action === "gmail_feed") {
+    // Gmail's unread-inbox Atom feed, read with your existing Chrome sign-in: no password or App Password needed.
+    // Only this fixed Google URL is fetched; the account slot (u/0, u/1, ...) is the only input.
+    const slot = Math.max(0, Math.min(9, parseInt(p.account_index, 10) || 0));
+    const response = await fetch(`https://mail.google.com/mail/u/${slot}/feed/atom`, { credentials: "include", cache: "no-store" });
+    const finalUrl = new URL(response.url);
+    if (!response.ok || finalUrl.hostname !== "mail.google.com") {
+      return { status: "error", message: "Not signed in to Gmail in Chrome (for that account).", http_status: response.status };
+    }
+    return { status: "success", xml: (await response.text()).slice(0, 300000) };
+  }
+
   const { tab } = await currentWindowTab();
   if (!tab) return { status: "error", message: "No Chrome window is open." };
 
