@@ -19,5 +19,6 @@ workspace/*
 logs/
 # Appu's dedicated Chrome profile (logins/cookies)
 browser_profile/
-# The Chrome extension's key (written by Appu at start-up)
+# The Chrome extension's key (written by Appu at start-up; database/chrome_bridge_key.txt is the secret itself)
 chrome_extension/config.js
+database/*.txt
