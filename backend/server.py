@@ -375,6 +375,10 @@ async def chrome_extension_socket(socket: WebSocket):
         chrome_bridge.note_rejected()
         await socket.close(code=1008)
         return
+    if chrome_bridge.needs_reload(hello.get("version")):  # Extension code changed on disk: make Chrome load it
+        await socket.send_text(json.dumps({"type": "reload"}))
+        await socket.close()
+        return
     bridge = chrome_bridge.shared()
     bridge.attach(socket, asyncio.get_running_loop(), hello.get("version"))
     try:

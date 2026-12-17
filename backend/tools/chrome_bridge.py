@@ -10,8 +10,12 @@ Tools call ChromeBridge.call(action, **params) from any thread; the reply comes 
 import asyncio
 import itertools
 import json
+import os
 import secrets
+import shutil
+import subprocess
 import threading
+import time
 from concurrent.futures import Future, TimeoutError as FutureTimeout
 from pathlib import Path
 
@@ -50,6 +54,61 @@ def write_extension_config(port: int = 8000) -> None:
             config.write_text(text, encoding="utf-8")
     except OSError as error:
         print(f"[Chrome] could not write extension config: {error}")
+
+
+def _version(text) -> tuple[int, ...]:
+    try:
+        return tuple(int(part) for part in str(text).split("."))
+    except ValueError:
+        return ()
+
+
+def disk_version() -> str:
+    try:
+        return str(json.loads((EXTENSION_DIR / "manifest.json").read_text(encoding="utf-8")).get("version", ""))
+    except (OSError, ValueError):
+        return ""
+
+
+_reload_sent: set[str] = set()
+
+
+def needs_reload(running_version) -> bool:
+    """True (once per outdated version) when the extension Chrome runs is older than the files on disk."""
+    on_disk = disk_version()
+    running = str(running_version or "")
+    if not on_disk or not running or _version(running) >= _version(on_disk) or running in _reload_sent:
+        return False
+    _reload_sent.add(running)
+    print(f"[Chrome] extension {running} is older than {on_disk} on disk: asking Chrome to reload it", flush=True)
+    return True
+
+
+def find_chrome() -> str | None:
+    candidates = [shutil.which("chrome")] + [
+        os.path.join(os.environ.get(root, ""), "Google", "Chrome", "Application", "chrome.exe")
+        for root in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA")]
+    return next((path for path in candidates if path and os.path.isfile(path)), None)
+
+
+def ensure_connected(wait_seconds: float = 25) -> bool:
+    """Make sure the extension is connected, starting Chrome in the background (no window) if it isn't running.
+    The extension then connects by itself; Gmail can be read without any Chrome window on screen."""
+    bridge = shared()
+    if bridge.connected():
+        return True
+    import psutil
+    running = any((proc.info.get("name") or "").lower() == "chrome.exe" for proc in psutil.process_iter(["name"]))
+    if not running:
+        chrome = find_chrome()
+        if chrome:
+            print("[Chrome] starting Chrome in the background for Appu", flush=True)
+            subprocess.Popen([chrome, "--no-startup-window"], close_fds=True,
+                             creationflags=getattr(subprocess, "DETACHED_PROCESS", 0))
+    deadline = time.time() + wait_seconds
+    while not bridge.connected() and time.time() < deadline:
+        time.sleep(0.5)
+    return bridge.connected()
 
 
 KEY_REJECTED = ("Appu's Chrome extension is running with an old key. Open chrome://extensions and click the "

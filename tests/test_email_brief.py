@@ -92,3 +92,41 @@ def test_brief_tool_registered_for_email_agent(tmp_path):
     mail = build_registries(ReminderStore(tmp_path / "r.json"), TodoStore(tmp_path / "t.json"))["email_agent"]
     assert mail.has("brief_unread_emails") and not mail.is_risky("brief_unread_emails", {})
     assert "brief_unread_emails(max_results" in mail.describe()
+
+
+def test_print_view_html_becomes_readable_text():
+    from backend.tools.email_tools import print_view_text
+    html = ("<html><head><title>Gmail</title><style>p{}</style></head><body><script>var x=1</script>"
+            "<table><tr><td><b>Workshop</b></td></tr></table><div>Hi&nbsp;sir,<br>Register by <b>Friday</b>.</div>"
+            "<p>Thanks</p></body></html>")
+    text = print_view_text(html)
+    assert "var x" not in text and "p{}" not in text and "Gmail" not in text
+    assert "Workshop" in text and "Hi sir," in text and "Register by Friday." in text and "Thanks" in text
+
+
+def test_read_email_uses_chrome_without_app_password(monkeypatch):
+    from backend.tools import chrome_bridge, email_tools
+
+    class FakeBridge:
+        def connected(self):
+            return True
+
+        def call(self, action, timeout=30, **params):
+            assert action == "gmail_message" and params == {"account_index": 4, "message_id": "1884712290032743240"}
+            return {"status": "success", "html": "<div>Hello from the workshop</div>"}
+
+    monkeypatch.setenv("GMAIL_ADDRESS", "student@school.example")
+    monkeypatch.setenv("GMAIL_APP_PASSWORD", "not-an-app-password")
+    monkeypatch.setattr(chrome_bridge, "shared", lambda: FakeBridge())
+    monkeypatch.setitem(email_tools._chrome_slot, "student@school.example", 4)
+    result = email_tools.read_email("1884712290032743240")
+    assert result["status"] == "success" and result["body"] == "Hello from the workshop"
+
+
+def test_extension_reload_requested_once_when_disk_is_newer(monkeypatch):
+    from backend.tools import chrome_bridge
+    monkeypatch.setattr(chrome_bridge, "disk_version", lambda: "1.4.0")
+    monkeypatch.setattr(chrome_bridge, "_reload_sent", set())
+    assert chrome_bridge.needs_reload("1.2.0") is True
+    assert chrome_bridge.needs_reload("1.2.0") is False  # No reload loop
+    assert chrome_bridge.needs_reload("1.4.0") is False

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Appu Bridge",
-  "version": "1.2.0",
+  "version": "1.4.0",
   "description": "Lets Appu (running on this laptop) read, click, type and play videos in your current Chrome window.",
   "minimum_chrome_version": "116",
   "permissions": ["tabs", "scripting", "alarms"],

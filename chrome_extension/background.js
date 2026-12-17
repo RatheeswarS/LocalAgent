@@ -33,6 +33,7 @@ async function connect() {
   socket.onmessage = async (event) => {
     let message;
     try { message = JSON.parse(event.data); } catch { return; }
+    if (message.type === "reload") { chrome.runtime.reload(); return; }  // Appu saw newer extension files on disk
     if (!message.id) return;
     let result;
     try {
@@ -86,7 +87,19 @@ function safeUrl(url) {
 
 // Open a URL in the current window: in the current tab when asked (or it's a blank/new tab), else a new tab.
 async function openInCurrentWindow(url, { reuse = false } = {}) {
-  const { win, tab } = await currentWindowTab();
+  let found;
+  try {
+    found = await currentWindowTab();
+  } catch (e) {
+    found = {};
+  }
+  const { win, tab } = found;
+  if (!win) {  // Chrome is running in the background with no window: open one
+    const created = await chrome.windows.create({ url, focused: true });
+    const first = created.tabs && created.tabs[0];
+    if (first) { await waitForLoad(first.id); return await chrome.tabs.get(first.id); }
+    return { title: "", url };
+  }
   const blank = !tab || !tab.url || /^(chrome:\/\/newtab|about:blank|chrome-search:)/.test(tab.url);
   let target;
   if (tab && (reuse || blank)) target = await chrome.tabs.update(tab.id, { url, active: true });
@@ -213,6 +226,43 @@ async function pagePlayWhenReady() {
   return false;
 }
 
+// Runs inside a Gmail tab showing the search "is:unread in:inbox": select all, mark as read.
+async function pageGmailMarkAllRead() {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const press = (el) => {
+    for (const type of ["mousedown", "mouseup", "click"]) {
+      el.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, view: window }));
+    }
+  };
+  const visible = (el) => el && el.getClientRects().length > 0;
+  const rows = () => [...document.querySelectorAll('div[role="main"] tr.zA')].filter(visible);
+  const deadline = Date.now() + 25000;
+  let box = null;
+  while (Date.now() < deadline) {
+    box = [...document.querySelectorAll('div[gh="mtb"] div[role="checkbox"], div[gh="mtb"] span[role="checkbox"]')].find(visible);
+    const empty = [...document.querySelectorAll('div[role="main"] td')].some((td) => /No messages matched your search/i.test(td.textContent));
+    if (empty) return { status: "success", marked: 0, message: "There were no unread emails to mark." };
+    if (box && rows().length) break;
+    await sleep(500);
+  }
+  if (!box || !rows().length) return { status: "error", message: "Gmail's inbox didn't finish loading." };
+  const count = rows().length;
+  press(box);
+  await sleep(800);
+  const selectAll = [...document.querySelectorAll('span[role="link"], span[tabindex]')]
+    .find((el) => visible(el) && /^Select all .*conversations/i.test(el.textContent.trim()));
+  if (selectAll) { press(selectAll); await sleep(800); }
+  const button = [...document.querySelectorAll('div[gh="mtb"] [aria-label], div[gh="mtb"] [data-tooltip]')]
+    .find((el) => visible(el) && /^mark as read$/i.test(el.getAttribute("aria-label") || el.getAttribute("data-tooltip") || ""));
+  if (!button) return { status: "error", message: "Couldn't find Gmail's 'Mark as read' button." };
+  press(button);
+  await sleep(1200);
+  const ok = [...document.querySelectorAll('button[name="ok"], div[role="alertdialog"] button')].find(visible);
+  if (ok) { press(ok); await sleep(1500); }
+  return { status: "success", marked: selectAll ? "all" : count,
+           message: selectAll ? "Marked all unread inbox emails as read." : `Marked ${count} unread emails as read.` };
+}
+
 // ---------------------------------------------------------------- actions
 async function handle(action, p) {
   if (action === "ping") return { status: "success", version: VERSION };
@@ -239,6 +289,54 @@ async function handle(action, p) {
       return { status: "error", message: "Not signed in to Gmail in Chrome (for that account).", http_status: response.status };
     }
     return { status: "success", xml: (await response.text()).slice(0, 300000) };
+  }
+
+  if (action === "gmail_mark_all_read") {
+    // Marks every unread inbox email of one account as read. Gmail offers no way to do this with just a sign-in,
+    // so Gmail loads in a minimized window (you don't see it), the inbox's own buttons are clicked, then it closes.
+    const slot = Math.max(0, Math.min(9, parseInt(p.account_index, 10) || 0));
+    const url = `https://mail.google.com/mail/u/${slot}/#search/is%3Aunread+in%3Ainbox`;
+    const win = await chrome.windows.create({ url, state: "minimized", focused: false });
+    try {
+      const tabId = win.tabs[0].id;
+      await waitForLoad(tabId, 30000);
+      const [result] = await chrome.scripting.executeScript({ target: { tabId }, func: pageGmailMarkAllRead });
+      return result && result.result ? result.result : { status: "error", message: "Gmail didn't respond." };
+    } finally {
+      chrome.windows.remove(win.id).catch(() => {});
+    }
+  }
+
+  if (action === "gmail_message") {
+    // One email's full text from Gmail's print view, with your Chrome sign-in. Only mail.google.com is fetched;
+    // the inputs are an account slot and a numeric message id (from the unread feed).
+    const slot = Math.max(0, Math.min(9, parseInt(p.account_index, 10) || 0));
+    const id = String(p.message_id || "");
+    if (!/^\d{6,25}$/.test(id)) return { status: "error", message: "Bad message id." };
+    const base = `https://mail.google.com/mail/u/${slot}/`;
+    const hex = BigInt(id).toString(16);
+    const get = async (url) => {
+      const response = await fetch(url, { credentials: "include", cache: "no-store" });
+      const host = new URL(response.url).hostname;
+      return { ok: response.ok && host === "mail.google.com", text: response.ok ? await response.text() : "" };
+    };
+    const isPrintView = (r) => r.ok && r.text.length > 200 && !r.text.includes("GLOBALS=");
+    const tries = [`${base}?ui=2&view=pt&search=all&permmsgid=msg-f:${id}`, `${base}?ui=2&view=pt&search=all&th=${hex}`];
+    for (const url of tries) {
+      const r = await get(url);
+      if (isPrintView(r)) return { status: "success", html: r.text.slice(0, 400000) };
+    }
+    // Gmail sometimes wants the account key (ik) from its own page before showing a print view
+    const shell = await get(base);
+    if (!shell.ok) return { status: "error", message: "Not signed in to Gmail in Chrome (for that account)." };
+    const ik = (shell.text.match(/GLOBALS=\[(?:[^,]*,){9}"([0-9a-f]{6,16})"/) || [])[1];
+    if (ik) {
+      for (const url of tries) {
+        const r = await get(url + `&ik=${ik}`);
+        if (isPrintView(r)) return { status: "success", html: r.text.slice(0, 400000) };
+      }
+    }
+    return { status: "error", message: "Gmail didn't return that email's print view." };
   }
 
   const { tab } = await currentWindowTab();

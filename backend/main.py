@@ -155,6 +155,8 @@ def build_registries(reminders: ReminderStore | None = None, todos: TodoStore | 
     mail.register("brief_unread_emails", email_tools.brief_unread_emails, "Read ALL unread emails (with text snippets) at once to brief the user on their inbox.")
     mail.register("search_emails", email_tools.search_emails, "Search mail with Gmail syntax (from:, subject:, newer_than:7d, has:attachment).")
     mail.register("read_email", email_tools.read_email, "Read one email's text by id.")
+    mail.register("mark_all_unread_read", email_tools.mark_all_unread_read,
+                  "Mark ALL unread inbox emails as read (works in the background; no Chrome window needed).")
     mail.register("send_email", email_tools.send_email, "Send an email from the user's Gmail.", risky=True)
 
     developer = ToolRegistry()

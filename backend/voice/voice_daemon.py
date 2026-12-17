@@ -65,24 +65,52 @@ def save_clip(audio: np.ndarray, label: str, keep: int | None = None) -> None:
         pass
 
 
-def open_microphone(sd, callback):
-    """Prefer the WASAPI version of the chosen mic (Windows noise suppression/beamforming applied).
+BLUETOOTH_MIC_HINTS = ("headset", "hands-free", "handsfree", "bthhfenum", "bluetooth", "hf audio", "airpods", "buds")
+VIRTUAL_INPUT_HINTS = ("sound mapper", "primary sound capture", "stereo mix", "what u hear", "loopback")
 
-    APPU_MIC in .env can pick a device by part of its name, e.g. APPU_MIC=Enco or APPU_MIC=Array.
-    """
-    wanted = os.getenv("APPU_MIC", "").strip().lower()
-    default_name = sd.query_devices(kind="input")["name"].lower()
-    wasapi = next((i for i, api in enumerate(sd.query_hostapis()) if "WASAPI" in api["name"]), None)
-    candidates = []
-    for index, device in enumerate(sd.query_devices()):
+
+def is_bluetooth_mic(name: str) -> bool:
+    """Opening a Bluetooth headset's mic switches it to hands-free (call) mode, which drops ALL audio on it -
+    YouTube, music - to mono phone quality for as long as the mic stays open. Appu avoids these."""
+    lowered = name.lower()
+    return any(hint in lowered for hint in BLUETOOTH_MIC_HINTS)
+
+
+def pick_microphones(devices: list[dict], default_name: str, wasapi: int | None, wanted: str = "") -> list[tuple[int, dict]]:
+    """Input devices to try, best first.
+
+    APPU_MIC (wanted) picks by part of the name and may even choose a Bluetooth mic. Otherwise Bluetooth and
+    virtual inputs are skipped (the Windows default is often the earbuds' headset mic), the default is used if
+    it is a real built-in mic, then the laptop's mic array, WASAPI first (Windows noise suppression applied)."""
+    ranked = []
+    for index, device in enumerate(devices):
         if device["max_input_channels"] <= 0:
             continue
         name = device["name"].lower()
-        match = wanted in name if wanted else (name[:24] in default_name or default_name[:24] in name)
-        if match:
-            candidates.append((device["hostapi"] != wasapi, index, device))
-    candidates.sort(key=lambda c: c[0])  # WASAPI first
-    for _, index, device in candidates + [(True, None, sd.query_devices(kind="input"))]:
+        if wanted:
+            if wanted not in name:
+                continue
+        elif is_bluetooth_mic(name) or any(hint in name for hint in VIRTUAL_INPUT_HINTS) or "@system32" in name:
+            continue
+        is_default = name[:24] in default_name or default_name[:24] in name
+        builtin = "array" in name or "microphone" in name
+        ranked.append(((device["hostapi"] != wasapi, not is_default, not builtin, index), index, device))
+    ranked.sort(key=lambda item: item[0])
+    return [(index, device) for _, index, device in ranked]
+
+
+def open_microphone(sd, callback):
+    """Open the best microphone (see pick_microphones). APPU_MIC in .env can pick one by part of its name,
+    e.g. APPU_MIC=Array, or APPU_MIC=Enco to use the earbuds anyway (music drops to call quality while Appu runs)."""
+    wanted = os.getenv("APPU_MIC", "").strip().lower()
+    default = sd.query_devices(kind="input")
+    wasapi = next((i for i, api in enumerate(sd.query_hostapis()) if "WASAPI" in api["name"]), None)
+    candidates = pick_microphones(list(sd.query_devices()), default["name"].lower(), wasapi, wanted)
+    if not candidates:
+        if is_bluetooth_mic(default["name"]):
+            log("WARNING: only a Bluetooth headset mic is available; using it lowers the headset's sound quality.")
+        candidates = [(None, default)]
+    for index, device in candidates:
         channels = min(2, device["max_input_channels"])
         extra = sd.WasapiSettings(auto_convert=True) if index is not None and device["hostapi"] == wasapi else None
         try:
