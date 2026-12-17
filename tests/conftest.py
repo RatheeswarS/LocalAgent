@@ -28,5 +28,5 @@ def no_real_upgrades(tmp_path, monkeypatch):
     monkeypatch.setattr(dev_tools, "WORKTREE_DIR", tmp_path / "upgrade-worktree")
     monkeypatch.setattr(command_history, "DATA_DIR", tmp_path / "database")  # Never write the real history
     monkeypatch.setattr(json_store, "DATA_DIR", tmp_path / "database")  # ...nor real learned recipes/preferences
-    for name in ("APPU_AGENT_MODEL", "APPU_MODEL", "APPU_CONFIRMATIONS", "APPU_SEPARATE_BROWSER"):  # The user's .env model choices must not change test brains
+    for name in ("APPU_AGENT_MODEL", "APPU_MODEL", "APPU_CONFIRMATIONS", "APPU_SEPARATE_BROWSER", "APPU_MAX_STEPS"):  # The user's .env model choices must not change test brains
         monkeypatch.delenv(name, raising=False)

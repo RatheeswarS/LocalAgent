@@ -12,7 +12,6 @@ class SystemAgent(BaseAgent):
         "Only close apps from the approved list, and only when the user asked. Approved: chrome, edge, spotify, discord, whatsapp, telegram, steam, notepad, calculator, paint, camera, vscode (Visual Studio Code).",
         "To switch to / focus / bring up an app that is already open (e.g. 'switch to VS Code'), call switch_to_window. Don't open a second copy.",
     ]
-    max_steps = 10
 
 
 if __name__ == "__main__":

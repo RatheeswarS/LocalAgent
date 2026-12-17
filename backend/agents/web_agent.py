@@ -12,7 +12,6 @@ class WebAgent(BaseAgent):
         "For weather, use get_weather instead of a web search.",
         "Never invent facts, dates, or URLs. Include source URLs in your final_answer.",
     ]
-    max_steps = 8
 
 
 if __name__ == "__main__":

@@ -18,7 +18,6 @@ class FileAgent(BaseAgent):
         "Only set overwrite=true when the user clearly asked to replace an existing file.",
         "Secrets (.env, keys, passwords) and app data are off limits; if a tool refuses, tell the user why.",
     ]
-    max_steps = 12
 
 
 if __name__ == "__main__":
