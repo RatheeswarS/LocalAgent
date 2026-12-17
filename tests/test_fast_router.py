@@ -98,3 +98,12 @@ def test_orb_commands(said, visible):
     router = fr.FastRouter()
     router.orb_control = lambda v: seen.append(v) or True
     assert router.try_handle(said) and seen == [visible]
+
+
+def test_partial_multi_step_hands_rest_to_manager(actions):
+    """'open github and open the local agent repository': open GitHub instantly, leave the repo to the Manager."""
+    log, router = actions
+    assert router.try_handle("open github and open the local agent repository") is None
+    assert log[-1] == ("url", "https://github.com")
+    assert router.handoff and router.handoff.endswith("Now: open the local agent repository")
+    assert "GitHub" in router.handoff

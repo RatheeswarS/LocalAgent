@@ -198,6 +198,7 @@ class FastRouter:
         self.started_claude_code = False  # Set when an instant command hands work to Claude Code (self-upgrade)
         self._answered = self._issue = False
         self.last_quiet = False
+        self.handoff = None  # Set when the first steps of a multi-step command ran here and the rest needs the Manager
         reply = self._try_handle(text)
         self.last_quiet = bool(reply) and not self._answered and not self._issue
         return reply
@@ -242,12 +243,15 @@ class FastRouter:
         if len(steps) < 2 or not all(self._match(step) for step in steps):
             return None
         replies = []
-        for step in steps:
+        for index, step in enumerate(steps):
             reply = self._run_one(step)
-            if not reply:  # Stop at the first failed step (the Manager can't redo half a job)
+            if not reply:  # "open github and open my localagent repo": the rest goes to the Manager
                 if not replies:
                     return None
-                return self._issue_reply(" ".join(replies) + f" But I couldn't do this part: {step}.")
+                done = " ".join(replies)
+                rest = " and then ".join(steps[index:])
+                self.handoff = f"(Already done just now: {done}) Now: {rest}"
+                return None
             replies.append(reply)
             time.sleep(0.25)  # Let the browser/window settle before the next shortcut
         return " ".join(replies)

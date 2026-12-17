@@ -397,6 +397,10 @@ RULES:
                                      quiet=getattr(self.fast_router, "last_quiet", False))
                 report["_started_claude_code"] = bool(getattr(self.fast_router, "started_claude_code", False))
                 return report
+            handoff = getattr(self.fast_router, "handoff", None)
+            if handoff:  # First steps ran instantly; plan only what is left
+                print(f"[FastRouter] handed the rest to the Manager: {handoff}")
+                return handoff
 
         if self.learner:  # Something Claude already worked out once: replay it with no AI call
             with telemetry.stage("replay"):
