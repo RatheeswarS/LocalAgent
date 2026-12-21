@@ -18,6 +18,7 @@ AGENT_STEPS = {
     "productivity_agent": 24,
     "scheduler_agent": 18,
     "media_agent": 18,
+    "leetcode_agent": 18,
     "developer_agent": 18,
     "operator_agent": 9,  # Each step can be a whole laptop task of up to 10 minutes
 }

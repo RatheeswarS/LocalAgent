@@ -97,6 +97,7 @@
       border-bottom: 2px solid transparent;
     }
     .mode-tab.active { color: var(--cyan); border-bottom-color: var(--cyan); }
+    @media (max-width: 520px) { .mode-tab { padding: 10px 2px; font-size: 0.7rem; letter-spacing: 0.4px; } }
 
     /* ---------- Layout ---------- */
     .layout { flex: 1; display: flex; min-height: 0; }
@@ -338,6 +339,19 @@
     .learned-row .actions { margin-left: auto; display: flex; gap: 4px; }
     .learned-row .actions button { font-size: 0.66rem; padding: 2px 8px; }
     .learned-row .actions .danger { color: var(--red); border-color: var(--red); }
+    /* ---------- DSA checklist ---------- */
+    #dsa-view { overflow-y: auto; padding: 14px; gap: 12px; }
+    #dsa-list { display: flex; flex-direction: column; gap: 6px; }
+    .dsa-row { display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-radius: 8px;
+      background: rgba(8, 18, 34, 0.6); border-left: 3px solid var(--line); flex-shrink: 0; }
+    .dsa-row.done { border-left-color: var(--green); }
+    .dsa-row.skipped { border-left-color: var(--amber); }
+    .dsa-row.next { border-left-color: var(--cyan); }
+    .dsa-row input { width: 18px; height: 18px; flex-shrink: 0; accent-color: var(--green); }
+    .dsa-row .what { flex: 1; min-width: 0; }
+    .dsa-row .what a { color: var(--text); font-size: 0.86rem; word-break: break-word; }
+    .dsa-row .about { font-size: 0.7rem; color: var(--muted); margin-top: 2px; }
+    .dsa-row .chip { font-size: 0.66rem; padding: 4px 8px; flex-shrink: 0; }
     #file-list { flex: 1; overflow-y: auto; padding: 14px; display: flex; flex-direction: column; gap: 10px; }
     .file-card { background: rgba(14, 27, 48, 0.85); border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; display: flex; justify-content: space-between; align-items: center; gap: 12px; }
     .file-info { min-width: 0; flex: 1; }
@@ -422,6 +436,7 @@
     <button id="tab-hud" class="mode-tab tab-hud" type="button">Systems</button>
     <button id="tab-files" class="mode-tab" type="button">Files</button>
     <button id="tab-learned" class="mode-tab" type="button">Learned</button>
+    <button id="tab-dsa" class="mode-tab" type="button">DSA</button>
     <button id="tab-screen" class="mode-tab" type="button">Screen</button>
   </nav>
 
@@ -559,6 +574,21 @@
         <button type="button" data-lfilter="shortcuts">Shortcuts</button>
       </div>
       <div id="learned-list" class="list"><div class="empty">Nothing learned yet.</div></div>
+    </section>
+    <!-- DSA VIEW -->
+    <section id="dsa-view" class="view hidden">
+      <div class="learned-head">
+        <div id="dsa-summary" class="cmd-summary"></div>
+        <button id="dsa-next" class="chip" type="button">Open next on laptop</button>
+        <button id="dsa-check" class="chip" type="button">Check LeetCode now</button>
+      </div>
+      <div class="cmd-filter" role="group" aria-label="Filter problems">
+        <button type="button" class="active" data-dfilter="all">All</button>
+        <button type="button" data-dfilter="open">To do</button>
+        <button type="button" data-dfilter="done">Solved</button>
+        <button type="button" data-dfilter="skipped">Skipped</button>
+      </div>
+      <div id="dsa-list"><div class="empty">Loading the checklist.</div></div>
     </section>
     <!-- SCREEN VIEW -->
     <section id="screen-view" class="view hidden">
@@ -1037,7 +1067,7 @@
 
     /* ---------- Tabs ---------- */
     function showTab(name) {
-      for (const [tab, view, key] of [[tabChat, chatView, "chat"], [tabHud, hudView, "hud"], [tabFiles, filesView, "files"], [$("tab-screen"), $("screen-view"), "screen"], [$("tab-learned"), $("learned-view"), "learned"]]) {
+      for (const [tab, view, key] of [[tabChat, chatView, "chat"], [tabHud, hudView, "hud"], [tabFiles, filesView, "files"], [$("tab-screen"), $("screen-view"), "screen"], [$("tab-learned"), $("learned-view"), "learned"], [$("tab-dsa"), $("dsa-view"), "dsa"]]) {
         tab.classList.toggle("active", key === name);
         view.classList.toggle("hidden", key !== name);
       }
@@ -1045,9 +1075,85 @@
       if (name === "files" && !filesLoadedOnce) { filesLoadedOnce = true; loadFolder(activeFolder); }
       if (name === "screen") startScreen(); else stopScreen();
       if (name === "learned") loadLearned();
+      if (name === "dsa") loadDsa();
     }
     $("tab-screen").addEventListener("click", () => showTab("screen"));
     $("tab-learned").addEventListener("click", () => showTab("learned"));
+    $("tab-dsa").addEventListener("click", () => showTab("dsa"));
+
+    /* ---------- DSA checklist (the same list as dsa_checklist.md) ---------- */
+    let dsaData = { items: [] }, dsaFilter = "all";
+    async function dsaAction(url, body) {
+      const data = await learnedFetch(url, { method: "POST", body: body ? JSON.stringify(body) : undefined, title: "DSA" });
+      if (data && data.message) showToast({ title: "DSA", message: data.message, level: "info" });
+      await loadDsa();  // Also after a failure: puts the tick box back to the saved state
+    }
+    function dsaRow(item) {
+      const row = document.createElement("div");
+      row.className = `dsa-row ${item.state}${item.number === dsaData.next ? " next" : ""}`;
+      const box = document.createElement("input");
+      box.type = "checkbox"; box.checked = item.state === "done";
+      box.setAttribute("aria-label", `${item.title} solved`);
+      box.addEventListener("change", () => dsaAction("/dsa/mark", { number: item.number, state: box.checked ? "done" : "open" }));
+      const what = document.createElement("div");
+      what.className = "what";
+      const link = document.createElement("a");
+      link.href = item.can_verify ? item.leetcode_url : item.tuf_url;
+      link.target = "_blank"; link.rel = "noopener";
+      link.textContent = `${item.number}. ${item.title}`;
+      const about = document.createElement("div");
+      about.className = "about";
+      about.textContent = [item.number === dsaData.next && "Next up", item.difficulty,
+        !item.can_verify && (item.premium ? "LeetCode Premium, tick by hand" : "takeuforward, tick by hand"),
+        item.state === "skipped" && "skipped",
+        item.solved_on && `solved ${item.solved_on}${item.verified ? ", verified on LeetCode" : ""}`].filter(Boolean).join(" · ");
+      what.append(link, about);
+      row.append(box, what);
+      const chip = (label, action) => {
+        const button = document.createElement("button");
+        button.className = "chip"; button.type = "button"; button.textContent = label;
+        button.addEventListener("click", action);
+        row.appendChild(button);
+      };
+      if (item.state !== "done") {
+        const skipped = item.state === "skipped";
+        chip(skipped ? "Unskip" : "Skip", () => dsaAction("/dsa/mark", { number: item.number, state: skipped ? "open" : "skipped" }));
+      }
+      chip("Open", () => dsaAction(`/dsa/open?number=${item.number}`));
+      return row;
+    }
+    function renderDsa() {
+      const items = dsaData.items.filter((i) => dsaFilter === "all" || i.state === dsaFilter);
+      const list = $("dsa-list");
+      list.replaceChildren(...items.map(dsaRow));
+      if (!items.length) {
+        const empty = document.createElement("div");
+        empty.className = "empty"; empty.textContent = "No problems here.";
+        list.appendChild(empty);
+      }
+    }
+    async function loadDsa() {
+      const data = await learnedFetch("/dsa", { title: "DSA" });
+      if (!data) return;
+      dsaData = data;
+      $("dsa-summary").replaceChildren(...[["Solved", `${data.done} / ${data.total}`], ["Skipped", data.skipped]].map(([label, value]) => {
+        const pill = document.createElement("span");
+        pill.className = "pill";
+        const b = document.createElement("b");
+        b.textContent = value;
+        pill.append(`${label} `, b);
+        return pill;
+      }));
+      renderDsa();
+    }
+    for (const [id, url] of [["dsa-next", "/dsa/open"], ["dsa-check", "/dsa/check"]]) {
+      $(id).addEventListener("click", async () => { $(id).disabled = true; try { await dsaAction(url); } finally { $(id).disabled = false; } });
+    }
+    document.querySelectorAll("[data-dfilter]").forEach((button) => button.addEventListener("click", () => {
+      dsaFilter = button.dataset.dfilter;
+      document.querySelectorAll("[data-dfilter]").forEach((b) => b.classList.toggle("active", b === button));
+      renderDsa();
+    }));
 
     /* ---------- Learned: what Appu replays without Claude ---------- */
     let learnedItems = [], learnedFilter = "all";
@@ -1058,7 +1164,7 @@
       const res = await fetch(url, { ...options, headers: { "Content-Type": "application/json", "X-Appu-Pin": pin, ...(options.headers || {}) } });
       if (res.status === 401) { showLock("Session locked. Please re-enter your PIN."); return null; }
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) { showToast({ title: "Learned", message: data.detail || "That didn't work.", level: "warning" }); return null; }
+      if (!res.ok) { showToast({ title: options.title || "Learned", message: data.detail || "That didn't work.", level: "warning" }); return null; }
       return data;
     }
     function learnedWhen(iso) { return iso ? new Date(iso).toLocaleDateString([], { day: "numeric", month: "short" }) : "never"; }

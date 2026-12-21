@@ -63,10 +63,9 @@ def start_appu(auto: bool = False) -> None:
         sys.exit(1)
 
     LOG_DIR.mkdir(parents=True, exist_ok=True)
-    flags = (
-        getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        | getattr(subprocess, "DETACHED_PROCESS", 0)
-    )
+    # Not DETACHED_PROCESS: it cancels CREATE_NO_WINDOW, and the venv's python.exe starts a second python.exe,
+    # which then opens a visible console window (closing that window would kill Appu).
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
     with LOG_FILE.open("a", encoding="utf-8") as log_handle:
         proc = subprocess.Popen(

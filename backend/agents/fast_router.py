@@ -48,6 +48,7 @@ STEP_SPLIT = re.compile(r"\s*(?:,\s*)?\b(?:and then|then|and also|after that|and
 ORDINALS = {"first": 1, "second": 2, "third": 3, "fourth": 4, "fifth": 5, "sixth": 6, "seventh": 7, "eighth": 8,
             "last": 9, "1st": 1, "2nd": 2, "3rd": 3, "4th": 4, "5th": 5, "6th": 6, "7th": 7, "8th": 8}
 TAB = r"(?:tab|tabs)"
+DSA = r"(?:leet ?code|lead code|lit code|dsa|d s a|striver'?s?)"  # "lead code": how speech recognition hears it
 UPGRADE_REQUEST = (
     r"(?:upgrade|improve|update|extend) (?:yourself|your ?self|your code|appu)(?: so that| so| to| with| by| and)? (.{6,})|"
     r"(?:add|build|create|make|write|give yourself|give appu) (?:a |an |the )?(?:new )?(?:tool|feature|capability|ability|command|skill to your code|function)s?"
@@ -80,7 +81,8 @@ def youtube_top_result(query: str) -> tuple[str, str] | None:
 
 
 class FastRouter:
-    def __init__(self, reminders=None, show_screen=None, todos=None, upgrader=None):
+    def __init__(self, reminders=None, show_screen=None, todos=None, upgrader=None, practice=None):
+        self.practice = practice  # PracticeSheet: the DSA checklist and LeetCode
         self.reminders = reminders
         self.todos = todos
         self.upgrader = upgrader
@@ -190,6 +192,40 @@ class FastRouter:
             (r"(?:set |start )?(?:a )?timer (?:for )?(\w+(?: \w+)?) (second|minute|hour)s?|(\w+) (second|minute|hour) timer", self._timer),
             (r"remind me in (\w+) (minute|hour)s? to (.+)|remind me to (.+) in (\w+) (minute|hour)s?", self._remind),
         ]
+
+        if practice:
+            self.rules[:0] = self._practice_rules()
+
+    def _practice_rules(self) -> list:
+        """The DSA checklist. Anything that needs thinking (hints, reviews) goes to the LeetCode agent."""
+        item = r"(?:problem|question)"
+        this = rf"(?:the |this |today'?s )?(?:{DSA} )?{item}"
+        done = r"(?:as )?(?:done|solved|complete|completed)"
+
+        def run(action, numbered=False):
+            return self._info(lambda m: self._practice(action, *([int(m.group(1))] if numbered else [])))
+
+        return [
+            (rf"(?:open|show|give)(?: me)? (?:the |my |a )?(?:next |today'?s |new )?{DSA} {item}|"
+             rf"(?:open|show|give)(?: me)? (?:the )?(?:next|today'?s) {item}", run("open_problem")),
+            (rf"(?:open|show|give)(?: me)? (?:the )?(?:{DSA} )?{item} (?:number )?(\d+)", run("open_problem", True)),
+            (rf"i(?:'ve| have)? (?:just )?(?:solved it|(?:solved|finished|completed) {this})|"
+             rf"(?:check|verify)(?: if| whether)? i(?:'ve| have)? (?:solved it|(?:solved|finished|completed) {this})|"
+             rf"(?:check|verify) my {DSA}(?: submissions?| progress| solutions?)?|(?:did i solve|have i solved) (?:it|{this})",
+             run("check_solved")),
+            (rf"mark (?:the )?(?:{DSA} )?{item} (?:number )?(\d+) {done}", run("mark_done", True)),
+            (rf"mark (?:it|{this}) {done}", run("mark_done")),
+            (rf"skip {this}", run("skip_problem")),
+            (rf"(?:show |what'?s |what is )?(?:me )?(?:my )?{DSA} progress|"
+             rf"how many (?:{DSA} )?{item}s (?:have i|did i|i have|i've) (?:solved?|done|finished|completed)|"
+             rf"how many {DSA} {item}s are left", run("progress")),
+            (rf"(?:open|show)(?: me)? (?:the |my )?{DSA} (?:checklist|check list|sheet|list)",
+             lambda m: self._practice("open_checklist")),
+        ]
+
+    def _practice(self, action: str, *args) -> str:
+        result = getattr(self.practice, action)(*args)
+        return result["message"] if result["status"] == "success" else self._issue_reply(result["message"])
 
     # ------------------------------------------------------------ entry point
     def try_handle(self, text: str) -> str | None:

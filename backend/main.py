@@ -8,6 +8,7 @@ from backend.agents.specialist_agents import (
     BrowserAgent,
     DeveloperAgent,
     EmailAgent,
+    LeetCodeAgent,
     MediaAgent,
     OperatorAgent,
     ProductivityAgent,
@@ -28,6 +29,7 @@ from backend.tools.file_tools import list_files, read_file, write_file
 from backend.core.command_history import CommandHistory, CountingBrain
 from backend.core.learner import Learner
 from backend.tools.user_files import edit_user_file, find_user_files, list_user_folder, read_user_file, write_user_file
+from backend.tools.practice_tools import PracticeSheet
 from backend.tools.productivity_tools import (
     FocusTools,
     TodoStore,
@@ -64,12 +66,14 @@ def play_on_youtube(query: str) -> dict:
 
 
 def build_registries(reminders: ReminderStore | None = None, todos: TodoStore | None = None,
-                     upgrader: SelfUpgrader | None = None, browser: BrowserController | None = None) -> dict[str, ToolRegistry]:
+                     upgrader: SelfUpgrader | None = None, browser: BrowserController | None = None,
+                     practice: PracticeSheet | None = None) -> dict[str, ToolRegistry]:
     """Each agent gets its own isolated registry, so it can only touch its own tools."""
     reminders = reminders or ReminderStore()
     todos = todos or TodoStore()
     upgrader = upgrader or SelfUpgrader()
     browser = browser or BrowserController()
+    practice = practice or PracticeSheet()
 
     files = ToolRegistry()
     files.register("list_files", list_files, "List files and folders inside the workspace.")
@@ -171,12 +175,24 @@ def build_registries(reminders: ReminderStore | None = None, todos: TodoStore | 
     developer.register("git_commit", git_commit, "Stage all changes and commit with a message.", risky=True)
     developer.register("git_push", git_push, "Push the current branch to origin.", risky=True)
 
+    leetcode = ToolRegistry()
+    leetcode.register("read_open_problem", practice.read_open_problem, "Read the problem open in the user's Chrome, the code in its editor, the language and the last run/submit result. help_type: hint | review | solution.")
+    leetcode.register("open_problem", practice.open_problem, "Open a problem from the DSA sheet in the user's Chrome: number=0 opens the next unchecked one.")
+    leetcode.register("check_solved", practice.check_solved, "Check the user's LeetCode account for accepted submissions and tick those problems.")
+    leetcode.register("mark_done", practice.mark_done, "Tick a problem by hand: number=0 means the one opened last (verified on LeetCode when possible); a number ticks it without checking.")
+    leetcode.register("mark_not_done", lambda number: practice.set_state(number, "open"), "Untick a problem by its number.")
+    leetcode.register("skip_problem", practice.skip_problem, "Skip a problem for now (number=0: the one opened last) and open the next one.")
+    leetcode.register("find_problems", practice.find_problems, "List sheet problems by words in the title and/or state (open, done, skipped).")
+    leetcode.register("progress", practice.progress, "How many sheet problems are solved, and which is next.")
+    leetcode.register("open_checklist", practice.open_checklist, "Open the checklist document (dsa_checklist.md) on the laptop.")
+
     operator = ToolRegistry()
     operator.register("run_laptop_task", run_laptop_task, "Run an open-ended laptop task with full tools.", risky=True)
 
     return {
         "browser_agent": web_browser,
         "email_agent": mail,
+        "leetcode_agent": leetcode,
         "developer_agent": developer,
         "operator_agent": operator,
         "file_agent": files,
@@ -189,20 +205,22 @@ def build_registries(reminders: ReminderStore | None = None, todos: TodoStore | 
 
 
 def build_appu(reminders: ReminderStore | None = None, todos: TodoStore | None = None, brain=None,
-               notify=None, show_screen=None) -> ManagerAgent:
+               notify=None, show_screen=None, practice: PracticeSheet | None = None) -> ManagerAgent:
     """Assemble Appu: shared brain, isolated per-agent registries, memory, and skills.
 
     `notify(title, message)` receives background events such as "upgrade ready".
     """
     reminders = reminders or ReminderStore()
     upgrader = SelfUpgrader(notify=notify)
-    registries = build_registries(reminders, todos, upgrader=upgrader)
+    practice = practice or PracticeSheet()
+    registries = build_registries(reminders, todos, upgrader=upgrader, practice=practice)
     brain = CountingBrain(brain or ClaudeCLIProvider())
     agent_classes = [FileAgent, SystemAgent, WebAgent, BrowserAgent, EmailAgent, SchedulerAgent, MediaAgent,
-                     ProductivityAgent, DeveloperAgent, OperatorAgent]
+                     ProductivityAgent, LeetCodeAgent, DeveloperAgent, OperatorAgent]
     agents = {cls.name: cls(brain=brain, registry=registries[cls.name]) for cls in agent_classes}
     return ManagerAgent(brain=brain, agents=agents, memory=MemoryStore(), skills=SkillLoader(),
-                        fast_router=FastRouter(reminders=reminders, show_screen=show_screen, todos=todos, upgrader=upgrader),
+                        fast_router=FastRouter(reminders=reminders, show_screen=show_screen, todos=todos, upgrader=upgrader,
+                                               practice=practice),
                         history=CommandHistory(), learner=Learner())
 
 

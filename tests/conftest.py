@@ -4,7 +4,7 @@ from pathlib import Path
 import pytest
 
 from backend.core import command_history, json_store
-from backend.tools import chrome_bridge, dev_tools
+from backend.tools import chrome_bridge, dev_tools, practice_tools
 
 MUTATING = {"worktree", "branch", "merge", "rebase", "commit", "add", "checkout", "reset", "push", "stash"}
 
@@ -28,5 +28,6 @@ def no_real_upgrades(tmp_path, monkeypatch):
     monkeypatch.setattr(dev_tools, "WORKTREE_DIR", tmp_path / "upgrade-worktree")
     monkeypatch.setattr(command_history, "DATA_DIR", tmp_path / "database")  # Never write the real history
     monkeypatch.setattr(json_store, "DATA_DIR", tmp_path / "database")  # ...nor real learned recipes/preferences
+    monkeypatch.setattr(practice_tools, "CHECKLIST_FILE", tmp_path / "dsa_checklist.md")  # ...nor the real checklist
     for name in ("APPU_AGENT_MODEL", "APPU_MODEL", "APPU_CONFIRMATIONS", "APPU_SEPARATE_BROWSER", "APPU_MAX_STEPS"):  # The user's .env model choices must not change test brains
         monkeypatch.delenv(name, raising=False)

@@ -263,6 +263,67 @@ async function pageGmailMarkAllRead() {
            message: selectAll ? "Marked all unread inbox emails as read." : `Marked ${count} unread emails as read.` };
 }
 
+// The user's newest LeetCode submissions, read with their sign-in. Runs in the extension, or inside a LeetCode tab
+// when LeetCode turns the extension's own request away. Fixed queries; the only inputs are a page offset and a slug.
+async function leetcodeSubmissions(offset, slug) {
+  const query = `query($offset: Int!, $slug: String!) {
+    userStatus { isSignedIn isPremium }
+    recent: submissionList(offset: $offset, limit: 20) { hasNext submissions { titleSlug statusDisplay timestamp } }
+    current: questionSubmissionList(questionSlug: $slug, offset: 0, limit: 20, status: 10) { submissions { statusDisplay timestamp } }
+  }`;
+  const get = async (url) => {
+    const response = await fetch(url, { credentials: "include", cache: "no-store" });
+    if (!response.ok) throw new Error(`LeetCode answered HTTP ${response.status}.`);
+    return await response.json();
+  };
+  const params = new URLSearchParams({ query, variables: JSON.stringify({ offset, slug }) });
+  const data = (await get(`https://leetcode.com/graphql/?${params}`)).data;
+  if (!data || !data.userStatus) throw new Error("LeetCode sent an unexpected answer.");
+  if (!data.userStatus.isSignedIn) return { status: "signed_out" };
+  let hasNext, rows;
+  if (data.recent && data.recent.submissions) {
+    hasNext = data.recent.hasNext;
+    rows = data.recent.submissions.map((s) => ({ slug: s.titleSlug, status: s.statusDisplay, timestamp: s.timestamp }));
+  } else {
+    const dump = await get(`https://leetcode.com/api/submissions/?offset=${offset}&limit=20`);
+    hasNext = dump.has_next;
+    rows = (dump.submissions_dump || []).map((s) => ({ slug: s.title_slug, status: s.status_display, timestamp: s.timestamp }));
+  }
+  const current = ((data.current && data.current.submissions) || []).filter((s) => s.statusDisplay === "Accepted");
+  return { status: "success", premium: Boolean(data.userStatus.isPremium), has_next: Boolean(hasNext),
+           submissions: rows, current_accepted: current.map((s) => String(s.timestamp)) };
+}
+
+// Runs in the page's own world (the Monaco editor object lives there): problem text, the user's code, last result.
+async function pageProblem() {
+  const text = (selector) => ((document.querySelector(selector) || {}).innerText || "").trim();
+  const slug = location.hostname === "leetcode.com" ? (location.pathname.match(/^\/problems\/([\w-]+)/) || [])[1] || "" : "";
+  let title = document.title.replace(/ - LeetCode$/, ""), statement = "", code = "", language = "";
+  if (slug) {
+    try {
+      const params = new URLSearchParams({
+        query: "query($slug: String!) { question(titleSlug: $slug) { title content } }", variables: JSON.stringify({ slug }) });
+      const { data } = await (await fetch(`/graphql/?${params}`, { cache: "no-store" })).json();
+      title = data.question.title;
+      statement = new DOMParser().parseFromString(data.question.content || "", "text/html").body.textContent;
+    } catch (e) { /* Read it off the page instead */ }
+    statement = statement || text('[data-track-load="description_content"]');
+  }
+  statement = (statement || document.body.innerText || "").replace(/\n\s*\n+/g, "\n").trim();
+  try {
+    const editors = window.monaco.editor.getEditors ? window.monaco.editor.getEditors() : [];
+    const models = [...editors.map((e) => e.getModel()), ...window.monaco.editor.getModels()].filter(Boolean);
+    const model = models.find((m) => !["plaintext", "json", "markdown"].includes(m.getLanguageId()) && m.getValue().trim());
+    if (model) { code = model.getValue(); language = model.getLanguageId(); }
+  } catch (e) { /* No Monaco on this page */ }
+  code = code || text(".view-lines").replace(/\u00a0/g, " ");
+  const result = ['[data-e2e-locator="submission-result"]', '[data-e2e-locator="console-result"]']
+    .map((selector) => document.querySelector(selector)).filter(Boolean)
+    .map((el) => ((el.parentElement && el.parentElement.parentElement) || el).innerText.trim().slice(0, 1500)).join("\n");
+  return { slug, url: location.origin + location.pathname, title, language, result,
+           statement: statement.slice(0, 12000), code: code.slice(0, 12000) };
+}
+
 // ---------------------------------------------------------------- actions
 async function handle(action, p) {
   if (action === "ping") return { status: "success", version: VERSION };
@@ -277,6 +338,58 @@ async function handle(action, p) {
   if (action === "open") {
     const tab = await openInCurrentWindow(safeUrl(p.url), { reuse: Boolean(p.same_tab) });
     return { status: "success", title: tab.title, url: tab.url };
+  }
+
+  if (action === "open_or_focus") {
+    // A tab already on that page (same site and path) comes to the front; otherwise the page opens
+    const wanted = new URL(safeUrl(p.url));
+    const path = wanted.pathname.replace(/\/$/, "");
+    const open = (await chrome.tabs.query({})).find((t) => {
+      try {
+        const url = new URL(t.url);
+        return url.hostname === wanted.hostname && (url.pathname === path || url.pathname.startsWith(path + "/"));
+      } catch (e) { return false; }
+    });
+    if (!open) {
+      const tab = await openInCurrentWindow(wanted.href);
+      return { status: "success", title: tab.title, url: tab.url };
+    }
+    await chrome.tabs.update(open.id, { active: true });
+    await chrome.windows.update(open.windowId, { focused: true });
+    return { status: "success", title: open.title, url: open.url, already_open: true };
+  }
+
+  if (action === "leetcode_submissions") {
+    const offset = Math.max(0, Math.min(1000, parseInt(p.offset, 10) || 0));
+    const slug = String(p.slug || "");
+    if (!/^[\w-]{0,200}$/.test(slug)) return { status: "error", message: "Bad problem name." };
+    let result, problem = "";
+    try {
+      result = await leetcodeSubmissions(offset, slug);
+    } catch (error) {
+      problem = error.message;
+    }
+    if (!result || result.status === "signed_out") {  // Ask again from a LeetCode tab, where the sign-in surely applies
+      const [tab] = await chrome.tabs.query({ url: "https://leetcode.com/*", status: "complete" });
+      if (tab) result = await run(tab.id, leetcodeSubmissions, [offset, slug]);
+      else if (!result) return { status: "error", message: `Couldn't read your LeetCode submissions: ${problem}` };
+    }
+    if (!result) return { status: "error", message: "Couldn't read your LeetCode submissions." };
+    if (result.status === "signed_out") return { status: "error", message: "You're not signed in to LeetCode in Chrome." };
+    return result;
+  }
+
+  if (action === "problem_page") {
+    // The problem in front of the user, else the LeetCode problem tab they used last
+    const isProblem = (t) => /^https:\/\/(leetcode\.com\/problems\/|takeuforward\.org\/)/.test((t && t.url) || "");
+    const { tab: front } = await currentWindowTab().catch(() => ({}));
+    const others = (await chrome.tabs.query({ url: "https://leetcode.com/problems/*" }))
+      .sort((a, b) => (b.lastAccessed || 0) - (a.lastAccessed || 0));
+    const target = isProblem(front) ? front : others[0];
+    if (!target) return { status: "error", message: "No LeetCode problem is open in Chrome. Open one first." };
+    const [page] = await chrome.scripting.executeScript({ target: { tabId: target.id }, world: "MAIN", func: pageProblem });
+    if (!page || !page.result) return { status: "error", message: "Couldn't read the problem page." };
+    return { status: "success", ...page.result };
   }
 
   if (action === "gmail_feed") {

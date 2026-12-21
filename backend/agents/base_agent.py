@@ -47,6 +47,8 @@ class BaseAgent:
     description = "Generic specialist agent."
     role = "You are one of Appu's specialist agents."
     extra_rules: list[str] = []
+    max_result_chars = MAX_RESULT_CHARS
+    uses_agent_model = True  # False: think with the main model, not the cheaper APPU_AGENT_MODEL
 
     def __init__(self, brain, registry: ToolRegistry, max_steps: int | None = None):
         self.brain = brain
@@ -86,7 +88,7 @@ class BaseAgent:
         history: list[str] = []
         self.last_trace: list[dict] = []  # Every tool call and how it went: the Learner turns these into recipes
         self.unfinished_progress = None
-        model = os.getenv("APPU_AGENT_MODEL", "").strip()
+        model = os.getenv("APPU_AGENT_MODEL", "").strip() if self.uses_agent_model else ""
         options = {"model": model} if model else {}
 
         for step in range(1, self.max_steps + 1):
@@ -132,8 +134,8 @@ class BaseAgent:
             if decision.get("finish") is True and result.get("status") == "success":
                 return "[done]"  # A plain action that worked: no need to ask the brain to say so
             result_text = json.dumps(result, ensure_ascii=False, default=str)
-            if len(result_text) > MAX_RESULT_CHARS:
-                result_text = result_text[:MAX_RESULT_CHARS] + "...(truncated)"
+            if len(result_text) > self.max_result_chars:
+                result_text = result_text[:self.max_result_chars] + "...(truncated)"
             history.append(f"Step {step}: Called {tool_name}({arguments}) -> Result: {result_text}")
 
         return self._report_unfinished(user_request, history, options)

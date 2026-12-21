@@ -411,7 +411,7 @@ class SelfUpgrader:
         subprocess.Popen(
             [str(VENV_PYTHON), str(SERVICE_SCRIPT), "restart", "--rollback-to", previous],
             cwd=str(PROJECT_ROOT), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            creationflags=NO_WINDOW | getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
+            creationflags=NO_WINDOW | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
             close_fds=True,
         )
         return {"status": "success", "message": f"{done} Restarting in a few seconds; I'll roll back automatically if anything breaks."}

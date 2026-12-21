@@ -1,10 +1,12 @@
-"""Greeting + unread-Gmail briefing spoken once each time Appu starts.
+"""Opens the next DSA problem, then greets and briefs the unread Gmail: at every start and after every wake-up.
 
 Steps, in order: say "Hello sir. I'm checking your Gmail" (one utterance, so Appu is talking for as short a time
 as possible), then brief the unread inbox (via the email agent's brief_unread_emails tool) or say why Gmail could
 not be reached. Without a usable Google App Password (school/work accounts often can't make one), the unread
 inbox is read through the user's signed-in Chrome instead.
-A process-level flag under a lock makes repeated triggers in the same process a no-op.
+With `practice`, the next unchecked problem is opened first and the greeting says which one it is.
+A process-level flag under a lock makes repeated start-up triggers in the same process a no-op; opening the laptop
+after sleep runs the routine again through run_wake_routine.
 """
 import threading
 from typing import Callable
@@ -17,6 +19,7 @@ CHROME_WAIT_SECONDS = 75  # At boot Chrome opens after Appu, and the extension r
 
 _lock = threading.Lock()
 _has_run = False
+_running = threading.Lock()  # Never two briefings at once (laptop closed and opened again straight away)
 
 
 def _default_brief() -> dict:
@@ -41,26 +44,50 @@ def summarize_brief(result: dict) -> str:
     return " ".join(lines)
 
 
-def run_startup_routine(speak: Callable[[str], None], brief: Callable[[], dict] = _default_brief) -> bool:
+def run_startup_routine(speak: Callable[[str], None], brief: Callable[[], dict] = _default_brief,
+                        practice: Callable[[], str] | None = None) -> bool:
     """Run the routine once per process. Returns False (doing nothing) if it already ran."""
     global _has_run
     with _lock:
         if _has_run:
             return False
         _has_run = True
-    _safe_speak(speak, f"{GREETING}. {CHECKING}.")
+    return run_wake_routine(speak, brief, practice)
+
+
+def run_wake_routine(speak: Callable[[str], None], brief: Callable[[], dict] = _default_brief,
+                     practice: Callable[[], str] | None = None) -> bool:
+    """Open the problem (practice() returns what to say about it), then brief Gmail. False if already running."""
+    if not _running.acquire(blocking=False):
+        return False
+    try:
+        _run(speak, brief, practice)
+    finally:
+        _running.release()
+    return True
+
+
+def _run(speak: Callable[[str], None], brief: Callable[[], dict], practice: Callable[[], str] | None) -> None:
+    opened = ""
+    if practice:
+        try:
+            opened = practice()
+        except Exception as error:  # The Gmail briefing must still happen
+            print(f"[Startup] could not open today's problem: {error}")
+    _safe_speak(speak, f"{GREETING}. {opened} Now {CHECKING}." if opened else f"{GREETING}. {CHECKING}.")
     try:
         message = summarize_brief(brief())
     except Exception as error:  # No internet, bad App Password, anything: never crash startup
         print(f"[Startup] Gmail check failed: {error}")
         message = UNREACHABLE
     _safe_speak(speak, message)
-    return True
 
 
-def start_in_background(speak: Callable[[str], None], brief: Callable[[], dict] = _default_brief) -> threading.Thread:
+def start_in_background(speak: Callable[[str], None], brief: Callable[[], dict] = _default_brief,
+                        practice: Callable[[], str] | None = None) -> threading.Thread:
     """Run the routine off the startup path so a slow Gmail login never delays the server."""
-    thread = threading.Thread(target=run_startup_routine, args=(speak, brief), name="appu-startup-routine", daemon=True)
+    thread = threading.Thread(target=run_startup_routine, args=(speak, brief, practice), name="appu-startup-routine",
+                              daemon=True)
     thread.start()
     return thread
 

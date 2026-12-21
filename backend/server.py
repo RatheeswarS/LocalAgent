@@ -9,6 +9,7 @@ import sys
 import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Literal
 
 import psutil
 import truststore
@@ -34,8 +35,10 @@ from backend.core.notifications import NotificationHub  # noqa: E402
 from backend.core.persona import assistant_name, user_title, wake_word  # noqa: E402
 from backend.core.sessions import TOKEN_PREFIX, LockedOut, LoginGuard  # noqa: E402
 from backend.core import startup_routine  # noqa: E402
+from backend.core.practice_watch import PracticeWatch, wait_for_network  # noqa: E402
 from backend.tools import chrome_bridge  # noqa: E402
 from backend.main import build_appu  # noqa: E402
+from backend.tools.practice_tools import PracticeSheet  # noqa: E402
 from backend.tools.productivity_tools import TodoStore  # noqa: E402
 from backend.tools.scheduler_tools import ReminderStore  # noqa: E402
 from backend.tools.search_tools import search_laptop_files  # noqa: E402
@@ -54,7 +57,9 @@ reminders = ReminderStore()
 todos = TodoStore()
 hub = NotificationHub()
 monitor = ProactiveMonitor(hub, reminders)  # run_command is set below, once Appu is built
+practice = PracticeSheet()
 appu = build_appu(
+    practice=practice,
     reminders=reminders,
     todos=todos,
     notify=lambda title, message: hub.push(title, message, level="reminder"),
@@ -114,6 +119,29 @@ def speak_startup(text: str) -> None:
         hub.push(assistant_name(), text, level="info")
 
 
+def open_after_wake() -> None:
+    """The laptop was opened again after sleep: same routine as at sign-in."""
+    def work() -> None:
+        wait_for_network()
+        startup_routine.run_wake_routine(speak_startup, practice=practice.opening_line)
+
+    threading.Thread(target=work, name="appu-wake-routine", daemon=True).start()
+
+
+def sync_practice() -> None:
+    """Tick problems LeetCode has accepted since the last check, and say so."""
+    if not chrome_bridge.shared().connected():
+        return
+    result = practice.check_solved()
+    if result["status"] != "success":
+        print(f"[DSA] could not check LeetCode: {result['message']}", flush=True)
+    elif result["newly_solved"]:
+        hub.push("LeetCode", result["message"], level="reminder")
+
+
+practice_watch = PracticeWatch(on_wake=open_after_wake, sync=sync_practice)
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     chrome_bridge.write_extension_config(int(os.getenv("APPU_PORT", "8000")))
@@ -126,8 +154,10 @@ async def lifespan(_app: FastAPI):
         finally:
             UPGRADE_RESULT.unlink(missing_ok=True)
     hub.push(f"{assistant_name()} online", f"All systems operational, {user_title()}.", speak=False)
-    startup_routine.start_in_background(speak_startup)
+    startup_routine.start_in_background(speak_startup, practice=practice.opening_line)
+    practice_watch.start()
     yield
+    practice_watch.stop()
     monitor.stop()
     if voice:
         voice.stop()
@@ -351,6 +381,45 @@ def learned_rename(request: RenameRequest, x_appu_pin: str | None = Header(defau
     if result["status"] != "success":
         raise HTTPException(status_code=400, detail=result["message"])
     return result
+
+
+class PracticeMark(BaseModel):
+    number: int
+    state: Literal["open", "done", "skipped"]
+
+
+def practice_result(result: dict) -> dict:
+    if result["status"] != "success":
+        raise HTTPException(status_code=400, detail=result["message"])
+    return result
+
+
+@app.get("/dsa")
+def practice_list(x_appu_pin: str | None = Header(default=None)):
+    """The DSA checklist: every problem with its state."""
+    verify_pin(x_appu_pin)
+    return practice.listing()
+
+
+@app.post("/dsa/mark")
+def practice_mark(request: PracticeMark, x_appu_pin: str | None = Header(default=None)):
+    """Tick, untick or skip a problem by hand."""
+    verify_pin(x_appu_pin)
+    return practice_result(practice.set_state(request.number, request.state))
+
+
+@app.post("/dsa/open")
+def practice_open(number: int = Query(default=0, ge=0), x_appu_pin: str | None = Header(default=None)):
+    """Open a problem in Chrome on the laptop (0 = the next unchecked one)."""
+    verify_pin(x_appu_pin)
+    return practice_result(practice.open_problem(number))
+
+
+@app.post("/dsa/check")
+def practice_check(x_appu_pin: str | None = Header(default=None)):
+    """Check LeetCode now for newly accepted problems."""
+    verify_pin(x_appu_pin)
+    return practice_result(practice.check_solved())
 
 
 @app.websocket("/extension/ws")
