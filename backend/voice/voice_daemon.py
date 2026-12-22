@@ -214,8 +214,11 @@ def find_wake(transcript: str, name: str | None = None) -> tuple[str | None, str
     return None, ""
 
 
+# "go select" / "go silence" are how Whisper mishears "go silent". The pattern must match the whole utterance, so
+# "go select the first tab" is still a normal command.
 SLEEP_PATTERN = re.compile(
-    r"^(?:(?:please|ok|okay|now|just|can you|could you)\s+)*(?:be silent|go silent|silent mode|stay silent|be quiet now|"
+    r"^(?:(?:please|ok|okay|now|just|can you|could you)\s+)*(?:be silent|go silent|go select|go silence|silent mode|"
+    r"stay silent|be quiet now|"
     r"go to sleep|sleep|sleep mode|go sleep|stop listening|don'?t listen|stop taking (?:my )?commands|take a break|"
     r"mute yourself|shush|leave me alone|do not disturb|don'?t disturb me|that'?s all for now|go quiet)"
     r"(?:\s+(?:now|for now|please|for a while))*$"

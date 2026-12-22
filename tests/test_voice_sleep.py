@@ -5,12 +5,14 @@ from backend.voice import voice_daemon as vd
 
 
 @pytest.mark.parametrize("said", ["be silent", "go silent", "Be silent now.", "go to sleep", "sleep", "stop listening",
-                                  "please be silent", "stop taking my commands", "shush", "do not disturb"])
+                                  "please be silent", "stop taking my commands", "shush", "do not disturb",
+                                  "go select", "Go select.", "go silence"])  # Logged mishearing of "go silent"
 def test_sleep_commands(said):
     assert vd.is_sleep_command(said)
 
 
-@pytest.mark.parametrize("said", ["set a sleep timer for 10 minutes", "put the laptop to sleep at 10", "play silent night"])
+@pytest.mark.parametrize("said", ["set a sleep timer for 10 minutes", "put the laptop to sleep at 10", "play silent night",
+                                  "go select the first tab", "select all", "go to select"])
 def test_not_sleep_commands(said):
     assert not vd.is_sleep_command(said)
 
