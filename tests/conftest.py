@@ -32,5 +32,5 @@ def no_real_upgrades(tmp_path, monkeypatch):
     monkeypatch.setattr(command_history, "DATA_DIR", tmp_path / "database")  # Never write the real history
     monkeypatch.setattr(json_store, "DATA_DIR", tmp_path / "database")  # ...nor real learned recipes/preferences
     monkeypatch.setattr(practice_tools, "CHECKLIST_FILE", tmp_path / "dsa_checklist.md")  # ...nor the real checklist
-    for name in ("APPU_AGENT_MODEL", "APPU_MODEL", "APPU_CONFIRMATIONS", "APPU_SEPARATE_BROWSER", "APPU_MAX_STEPS"):  # The user's .env model choices must not change test brains
+    for name in ("APPU_AGENT_MODEL", "APPU_MODEL", "APPU_CONFIRMATIONS", "APPU_SEPARATE_BROWSER", "APPU_MAX_STEPS", "APPU_WAKE_WORD"):  # The user's .env model choices must not change test brains
         monkeypatch.delenv(name, raising=False)

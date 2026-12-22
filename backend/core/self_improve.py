@@ -45,7 +45,7 @@ ERROR_LINE = re.compile(
     r"traceback|error|exception|failed|not recognized|couldn't|could not|can't|cannot|timed out|sorry, sir|"
     r"didn't work|unable to|invalid", re.I)
 COMMAND_START = re.compile(r"^\[(Voice\] command|Manager\] Planning|Chat\])", re.I)
-NOISE = re.compile(r"ignored \(no wake word|no speech recognised|timing: speaking", re.I)  # Background chatter
+NOISE = re.compile(r"ignored \((?:no wake word|not an instruction)|no speech recognised|timing: speaking", re.I)  # Background chatter
 EMAIL = re.compile(r"[\w.+-]+@[\w-]+(\.[\w-]+)+")
 
 GUIDE = """You are improving "Appu", a local personal AI assistant (Python FastAPI backend + single-file HTML frontend),

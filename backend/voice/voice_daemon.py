@@ -172,6 +172,10 @@ def is_command_like(text: str) -> bool:
     return len(heard.split()) >= 1 and bool(COMMAND_START.match(heard))
 
 
+def wake_word_required() -> bool:
+    return os.getenv("APPU_WAKE_WORD", "off").strip().lower() in {"on", "1", "true", "yes"}
+
+
 def find_wake(transcript: str, name: str | None = None) -> tuple[str | None, str]:
     """Return (strength, command). strength: 'strong' (clearly 'Appu'), 'weak' (probably a mishearing), or None.
 
@@ -655,6 +659,9 @@ class VoiceDaemon:
         self.sleeping = self._load_sleeping()
         self.follow_up_until = 0.0
         self.conversation_until = 0.0  # After a reply: instructions are accepted without the wake word
+        # Off by default: any instruction or question is a command, no "Appu" needed. Background chatter
+        # ("see you in the next video") is still ignored. APPU_WAKE_WORD=on in .env brings the wake word back.
+        self.require_wake = wake_word_required()
         self._follow_up_after_speech = 0.0
         self._speaking = threading.Event()
         self._busy = threading.Event()
@@ -844,7 +851,7 @@ class VoiceDaemon:
             return
 
         self._set_state("idle")
-        log(f"online. Say '{assistant_name()}, ...' to talk.")
+        log(f"online. Say '{assistant_name()}, ...' to talk." if self.require_wake else "online. Just talk: no wake word needed.")
         if self.command_model_size and self.command_model_size != self.model_size:
             threading.Thread(target=self._load_command_model, args=(WhisperModel,), daemon=True).start()
 
@@ -916,7 +923,8 @@ class VoiceDaemon:
             # Second chance: the fast model often mishears "Appu" ("pastor", "assume"). Only trusted when the result is an
             # instruction and both passes heard mostly the same words (the accurate model
             # sometimes invents "Appu" out of background audio).
-            if not woke and not in_follow_up and self._command_model is not None and len(_normalize(text).split()) >= 2:
+            if (self.require_wake and not woke and not in_follow_up and self._command_model is not None
+                    and len(_normalize(text).split()) >= 2):
                 rechecked = transcribe(self._command_model, utterance, hotwords=True)
                 woke2, command2 = match_wake(rechecked, name)
                 command2 = strip_wake_words(command2, name)
@@ -927,12 +935,12 @@ class VoiceDaemon:
             if not woke:
                 candidate = rechecked or text
                 answer_like = is_command_like(candidate) or len(spoken_digits(candidate)) >= 4  # e.g. the PIN
-                if (in_follow_up or in_conversation) and answer_like and not is_hallucination(candidate):
+                if (in_follow_up or in_conversation or not self.require_wake) and answer_like and not is_hallucination(candidate):
                     command = candidate
-                    if not in_follow_up:
+                    if self.require_wake and not in_follow_up:
                         log(f"follow-up without wake word: {command}")
                 else:
-                    log(f"ignored (no wake word, level {level:.4f}): {candidate}")
+                    log(f"ignored ({'no wake word' if self.require_wake else 'not an instruction'}, level {level:.4f}): {candidate}")
                     continue
 
             if woke and len(command) < 3:

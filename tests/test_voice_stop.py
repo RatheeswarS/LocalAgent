@@ -61,3 +61,10 @@ def test_persona_asks_for_short_spoken_replies():
 def test_confirmation_is_short(tool, args, said, expected):
     from backend.agents.manager_agent import ManagerAgent
     assert ManagerAgent.describe_action(tool, args, said) == expected
+
+
+def test_wake_word_off_by_default(monkeypatch):
+    monkeypatch.delenv("APPU_WAKE_WORD", raising=False)
+    assert VoiceDaemon(handle_command=lambda c: {}, show_orb=False).require_wake is False
+    monkeypatch.setenv("APPU_WAKE_WORD", "on")
+    assert VoiceDaemon(handle_command=lambda c: {}, show_orb=False).require_wake is True
