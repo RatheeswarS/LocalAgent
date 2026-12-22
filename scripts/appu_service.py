@@ -14,6 +14,7 @@ LOG_DIR = PROJECT_ROOT / "logs"
 LOG_FILE = LOG_DIR / "appu.log"
 PID_FILE = LOG_DIR / "appu.pid"
 UPGRADE_RESULT = LOG_DIR / "upgrade_result.json"
+QUIET_START = LOG_DIR / "appu.quiet_start"  # Tells the server to skip the spoken greeting until the user is back
 STOPPED_FLAG = LOG_DIR / "appu.stopped"  # Set by "stop": the autostart watchdog leaves Appu off until next boot
 
 HOST = "127.0.0.1"
@@ -162,9 +163,13 @@ def is_healthy(timeout: float = 90) -> bool:
     return False
 
 
-def restart_appu(rollback_to: str | None = None) -> None:
-    """Restart the background server. If it fails to boot and rollback_to is set, revert git and retry."""
+def restart_appu(rollback_to: str | None = None, quiet: bool = False) -> None:
+    """Restart the background server. If it fails to boot and rollback_to is set, revert git and retry.
+    quiet: an unattended restart (self-improvement); greet only once the user is at the laptop."""
     time.sleep(2)  # Let the caller finish answering the request that triggered the restart
+    if quiet:
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        QUIET_START.touch()
     stop_appu()
     for _ in range(20):
         if not is_server_listening():
@@ -177,6 +182,8 @@ def restart_appu(rollback_to: str | None = None) -> None:
     elif rollback_to:
         stop_appu()
         subprocess.run(["git", "reset", "--hard", "-q", rollback_to], cwd=str(PROJECT_ROOT))
+        if quiet:
+            QUIET_START.touch()
         start_appu()
         ok = is_healthy()
         result = {
@@ -196,7 +203,7 @@ if __name__ == "__main__":
     command = sys.argv[1].lower() if len(sys.argv) > 1 else "status"
     if command == "restart":
         target = sys.argv[sys.argv.index("--rollback-to") + 1] if "--rollback-to" in sys.argv else None
-        restart_appu(target)
+        restart_appu(target, quiet="--quiet" in sys.argv)
         sys.exit(0)
     if command == "start":
         start_appu(auto="--auto" in sys.argv)

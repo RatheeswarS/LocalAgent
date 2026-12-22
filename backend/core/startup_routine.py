@@ -5,6 +5,7 @@ as possible), then brief the unread inbox (via the email agent's brief_unread_em
 not be reached. Without a usable Google App Password (school/work accounts often can't make one), the unread
 inbox is read through the user's signed-in Chrome instead.
 With `practice`, the next unchecked problem is opened first and the greeting says which one it is.
+With `improvements`, the greeting also says what Appu changed in itself while the user was away (self_improve).
 A process-level flag under a lock makes repeated start-up triggers in the same process a no-op; opening the laptop
 after sleep runs the routine again through run_wake_routine.
 """
@@ -45,36 +46,46 @@ def summarize_brief(result: dict) -> str:
 
 
 def run_startup_routine(speak: Callable[[str], None], brief: Callable[[], dict] = _default_brief,
-                        practice: Callable[[], str] | None = None) -> bool:
+                        practice: Callable[[], str] | None = None,
+                        improvements: Callable[[], str] | None = None) -> bool:
     """Run the routine once per process. Returns False (doing nothing) if it already ran."""
     global _has_run
     with _lock:
         if _has_run:
             return False
         _has_run = True
-    return run_wake_routine(speak, brief, practice)
+    return run_wake_routine(speak, brief, practice, improvements)
 
 
 def run_wake_routine(speak: Callable[[str], None], brief: Callable[[], dict] = _default_brief,
-                     practice: Callable[[], str] | None = None) -> bool:
+                     practice: Callable[[], str] | None = None,
+                     improvements: Callable[[], str] | None = None) -> bool:
     """Open the problem (practice() returns what to say about it), then brief Gmail. False if already running."""
     if not _running.acquire(blocking=False):
         return False
     try:
-        _run(speak, brief, practice)
+        _run(speak, brief, practice, improvements)
     finally:
         _running.release()
     return True
 
 
-def _run(speak: Callable[[str], None], brief: Callable[[], dict], practice: Callable[[], str] | None) -> None:
+def _run(speak: Callable[[str], None], brief: Callable[[], dict], practice: Callable[[], str] | None,
+         improvements: Callable[[], str] | None = None) -> None:
     opened = ""
     if practice:
         try:
             opened = practice()
         except Exception as error:  # The Gmail briefing must still happen
             print(f"[Startup] could not open today's problem: {error}")
-    _safe_speak(speak, f"{GREETING}. {opened} Now {CHECKING}." if opened else f"{GREETING}. {CHECKING}.")
+    changed = ""
+    if improvements:
+        try:
+            changed = improvements()
+        except Exception as error:
+            print(f"[Startup] could not read the self-improvement journal: {error}")
+    extra = " ".join(part.strip() for part in (opened, changed) if part and part.strip())
+    _safe_speak(speak, f"{GREETING}. {extra} Now {CHECKING}." if extra else f"{GREETING}. {CHECKING}.")
     try:
         message = summarize_brief(brief())
     except Exception as error:  # No internet, bad App Password, anything: never crash startup
@@ -84,9 +95,11 @@ def _run(speak: Callable[[str], None], brief: Callable[[], dict], practice: Call
 
 
 def start_in_background(speak: Callable[[str], None], brief: Callable[[], dict] = _default_brief,
-                        practice: Callable[[], str] | None = None) -> threading.Thread:
+                        practice: Callable[[], str] | None = None,
+                        improvements: Callable[[], str] | None = None) -> threading.Thread:
     """Run the routine off the startup path so a slow Gmail login never delays the server."""
-    thread = threading.Thread(target=run_startup_routine, args=(speak, brief, practice), name="appu-startup-routine",
+    thread = threading.Thread(target=run_startup_routine, args=(speak, brief, practice, improvements),
+                              name="appu-startup-routine",
                               daemon=True)
     thread.start()
     return thread

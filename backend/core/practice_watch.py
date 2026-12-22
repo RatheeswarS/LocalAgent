@@ -95,6 +95,10 @@ class PracticeWatch:
     def stop(self) -> None:
         self._stop.set()
 
+    def expect_user(self) -> None:
+        """Run on_wake the next time someone is at the laptop (e.g. after a restart made while they were away)."""
+        self._woke = True
+
     def _loop(self) -> None:
         while not self._stop.wait(TICK_SECONDS):
             try:

@@ -1,16 +1,17 @@
 import json
 import os
-import shutil
 import subprocess
 import tempfile
 from pathlib import Path
+
+from backend.core.claude_bin import find_claude, looks_missing, wait_for_claude
 
 
 class ClaudeCLIProvider:
     """Connects Appu to Claude using the official Claude Code CLI."""
 
     def __init__(self):
-        self.claude_path = shutil.which("claude")
+        self.claude_path = find_claude() or wait_for_claude()
         if not self.claude_path:
             raise FileNotFoundError(
                 "Could not find the 'claude' CLI. Make sure Claude Code is installed."
@@ -27,7 +28,7 @@ class ClaudeCLIProvider:
         model: e.g. 'haiku' or 'sonnet'; defaults to APPU_MODEL from .env, else Claude Code's default.
         """
         command = [
-            self.claude_path,
+            "",  # The executable: filled in per attempt, since a Claude Code update can move or briefly remove it
             "-p",
             "--output-format",
             "json",
@@ -52,15 +53,7 @@ class ClaudeCLIProvider:
                     temp_path = temp_file.name
                 command.extend(["--system-prompt-file", temp_path])
 
-            completed = subprocess.run(
-                command,
-                input=prompt,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                timeout=60,
-                cwd=self.WORK_DIR,
-            )
+            completed = self._run(command, prompt)
         except subprocess.TimeoutExpired:
             return {"status": "error", "message": "Claude timed out after 60 seconds."}
         finally:
@@ -94,6 +87,32 @@ class ClaudeCLIProvider:
             "reply": data.get("result", ""),
             **usage_of(data),
         }
+
+
+    def _run(self, command: list[str], prompt: str) -> subprocess.CompletedProcess:
+        """Run the CLI; if Windows can't find it (Claude Code is updating itself), wait for the update and retry once."""
+        for attempt in range(2):
+            self.claude_path = find_claude() or self.claude_path
+            command[0] = self.claude_path
+            try:
+                completed = subprocess.run(
+                    command,
+                    input=prompt,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    timeout=60,
+                    cwd=self.WORK_DIR,
+                )
+            except FileNotFoundError:
+                if attempt:
+                    raise
+            else:
+                if attempt or completed.stdout.strip() or not looks_missing(completed.stderr):
+                    return completed
+            print("[Brain] Claude Code is missing (probably updating itself); waiting, then retrying.", flush=True)
+            self.claude_path = wait_for_claude() or self.claude_path
+        return completed
 
 
 def usage_of(data: dict) -> dict:

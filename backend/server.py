@@ -34,7 +34,7 @@ from backend.core.monitor import ProactiveMonitor  # noqa: E402
 from backend.core.notifications import NotificationHub  # noqa: E402
 from backend.core.persona import assistant_name, user_title, wake_word  # noqa: E402
 from backend.core.sessions import TOKEN_PREFIX, LockedOut, LoginGuard  # noqa: E402
-from backend.core import startup_routine  # noqa: E402
+from backend.core import self_improve, startup_routine  # noqa: E402
 from backend.core.practice_watch import PracticeWatch, wait_for_network  # noqa: E402
 from backend.tools import chrome_bridge  # noqa: E402
 from backend.main import build_appu  # noqa: E402
@@ -81,6 +81,7 @@ class RemoteInput(BaseModel):
     key: str = ""
     amount: int = 0
 UPGRADE_RESULT = Path(__file__).resolve().parent.parent / "logs" / "upgrade_result.json"
+QUIET_START = Path(__file__).resolve().parent.parent / "logs" / "appu.quiet_start"  # Set by an unattended restart
 
 
 def start_voice() -> None:
@@ -119,11 +120,20 @@ def speak_startup(text: str) -> None:
         hub.push(assistant_name(), text, level="info")
 
 
+def improvements_briefing() -> str:
+    """What Appu changed in itself while the user was away (also shown in the UI); "" if nothing new."""
+    line = self_improve.brief_line()
+    if line:
+        hub.push("Self-improvement", line, speak=False)
+    return line
+
+
 def open_after_wake() -> None:
     """The laptop was opened again after sleep: same routine as at sign-in."""
     def work() -> None:
         wait_for_network()
-        startup_routine.run_wake_routine(speak_startup, practice=practice.opening_line)
+        startup_routine.run_wake_routine(speak_startup, practice=practice.opening_line,
+                                         improvements=improvements_briefing)
 
     threading.Thread(target=work, name="appu-wake-routine", daemon=True).start()
 
@@ -147,15 +157,22 @@ async def lifespan(_app: FastAPI):
     chrome_bridge.write_extension_config(int(os.getenv("APPU_PORT", "8000")))
     monitor.start()
     start_voice()
+    quiet = QUIET_START.exists()
     if UPGRADE_RESULT.exists():
         try:
             result = json.loads(UPGRADE_RESULT.read_text(encoding="utf-8"))
-            hub.push("Self-upgrade", result.get("message", ""), level="reminder" if result.get("status") == "success" else "warning")
+            hub.push("Self-upgrade", result.get("message", ""), speak=not quiet,
+                     level="reminder" if result.get("status") == "success" else "warning")
         finally:
             UPGRADE_RESULT.unlink(missing_ok=True)
     hub.push(f"{assistant_name()} online", f"All systems operational, {user_title()}.", speak=False)
-    startup_routine.start_in_background(speak_startup, practice=practice.opening_line)
     practice_watch.start()
+    if quiet:  # Restarted by a self-improvement while the user may be away: greet when they're back
+        QUIET_START.unlink(missing_ok=True)
+        practice_watch.expect_user()
+    else:
+        startup_routine.start_in_background(speak_startup, practice=practice.opening_line,
+                                            improvements=improvements_briefing)
     yield
     practice_watch.stop()
     monitor.stop()

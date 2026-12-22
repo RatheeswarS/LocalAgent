@@ -7,6 +7,8 @@ import threading
 from datetime import datetime
 from pathlib import Path
 
+from backend.core.claude_bin import find_claude, wait_for_claude
+
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 HOME_ROOT = Path.home().resolve()
 VENV_PYTHON = PROJECT_ROOT / ".venv" / "Scripts" / "python.exe"
@@ -69,7 +71,7 @@ def _git(args: list[str], cwd: Path = PROJECT_ROOT, timeout: int = 60) -> subpro
 
 
 def _claude_path() -> str | None:
-    return shutil.which("claude")
+    return find_claude() or wait_for_claude()
 
 
 def _run_claude(prompt: str, cwd: Path, allowed_tools: str, timeout: int) -> dict:
